@@ -10,7 +10,9 @@ RUN npm run build
 
 # --- Stage 2: Python runtime ---
 FROM python:3.11-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# MALLOC_ARENA_MAX: Python threads (parallel database reads, background work) otherwise each
+# get their own malloc arena on Linux, which inflates memory well past what the data needs.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
 WORKDIR /app/backend
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt

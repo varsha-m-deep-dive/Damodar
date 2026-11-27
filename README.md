@@ -174,7 +174,7 @@ The first load reads up to 5 years of history (~180,000 sales lines, about 40 s)
 - Re-reading the last 45 days (not just "new" rows) picks up recent edits, cancellations and deletions.
 - An edit to an entry **older than 45 days** is picked up only with **Full reload** (admins). All history is never re-read automatically (set `DELTA_FULL_RELOAD_HOURS` to make it automatic again).
 - Applies to sales, bill-wise, purchases, orders, production and voucher headers. Balances (outstanding, payables, stock, BOM, masters) are small and always read in full.
-- The history tables are saved to `backend/datacache/` (`RAW_CACHE_DIR`), so a restart continues from the saved data with a normal refresh (~28 s) instead of reading all history (~55 s). On DigitalOcean the disk is replaced at every new deployment, so the first start after a deployment still reads everything once.
+- A restart or new deployment starts with one full read of the history (on DigitalOcean the disk is replaced at every restart, so nothing can be kept there). Where the disk persists (a local server or a VM), set `RAW_CACHE_DIR` and a restart continues from the saved tables with a normal refresh instead.
 
 ## 7. Speed
 

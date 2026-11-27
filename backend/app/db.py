@@ -190,6 +190,12 @@ def cached(key, fn, ttl=None):
             hit = _cache.get(key)
             if _fresh(hit, ttl):
                 return hit[1]
+            if hit and getattr(_ctx, "fresh_after", None) is not None:
+                # Refresh pass: let the old frame go before building the new one, so the two
+                # never sit in memory together (the 1 GB container has no room for that).
+                # Pages are answered from the KPI results meanwhile, not from these frames.
+                del _cache[key]
+                hit = None
         now = time.time()
         val = fn()
         with _lock:
