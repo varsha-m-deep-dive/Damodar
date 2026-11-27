@@ -142,7 +142,7 @@ npm run dev                       # opens http://localhost:5173, /api is proxied
 2. **Dimension columns**: if route/city are kept in other customer ledger-group levels, change `DIM_ROUTE` / `DIM_CITY`.
 3. **Bill-wise signs**: the code detects the sign of `araptransbillwise.billlineamount` automatically (billing must come out positive). If collections look inverted, check that view.
 4. **Festival dates** in `data/festivals.json` were entered from general knowledge; verify the lunar dates and add new years.
-5. **Performance**: the first request loads up to 5 years of sales (`HISTORY_YEARS`) and caches it for 15 minutes. If it is slow, lower `HISTORY_YEARS` or add an index on `date`/`companyname` in the underlying tables.
+5. **Performance**: see section 7. Pages are answered from figures computed in advance, so they open in well under a second; the database is only read in the background.
 
 ## 4. What the data showed while building this (worth fixing in Tally / the views)
 
@@ -170,11 +170,29 @@ npm run dev                       # opens http://localhost:5173, /api is proxied
 
 The first load reads up to 5 years of history (~180,000 sales lines, about 40 s). After that, each refresh reads only entries dated within the last **45 days** (`DELTA_OVERLAP_DAYS`) and swaps them in. Measured on the live data: **2,422 rows instead of 177,222; 5.7 s instead of 19 s** for sales.
 
-- Refresh happens automatically when the 15-minute cache expires, or with **Refresh data** in the sidebar. The sidebar shows how many lines the last refresh read.
+- Refresh happens automatically in the background (every 5 minutes it reloads anything older than 10), or with **Refresh data** in the sidebar. The sidebar shows how many lines the last refresh read.
 - Re-reading the last 45 days (not just "new" rows) picks up recent edits, cancellations and deletions.
-- An edit to an entry **older than 45 days** is picked up by the automatic full reload every 24 h (`DELTA_FULL_RELOAD_HOURS`), or immediately with **Full reload** (admins).
+- An edit to an entry **older than 45 days** is picked up only with **Full reload** (admins). All history is never re-read automatically (set `DELTA_FULL_RELOAD_HOURS` to make it automatic again).
 - Applies to sales, bill-wise, purchases, orders, production and voucher headers. Balances (outstanding, payables, stock, BOM, masters) are small and always read in full.
-- A restart or new deployment starts with one full load again.
+- The history tables are saved to `backend/datacache/` (`RAW_CACHE_DIR`), so a restart continues from the saved data with a normal refresh (~28 s) instead of reading all history (~55 s). On DigitalOcean the disk is replaced at every new deployment, so the first start after a deployment still reads everything once.
+
+## 7. Speed
+
+How the dashboard stays fast. Measured 27-Nov-2026 with the server running on a laptop in India against the live Neon database; on DigitalOcean add the network time to the browser (a few tenths of a second), and the computing steps run slower on its single CPU:
+
+| | Before | After |
+|---|---|---|
+| Open a page | 0.1–27 s (Receivables ~27 s, Control ~15 s) | under 0.6 s |
+| Open all 7 pages | about 1–1.5 minutes of computing | under 1 s |
+| Pages while data refreshes | waited for the refresh | unaffected (old figures stay until the new ones are ready) |
+| Refresh data | 68 s, then each page computed on first view | ~24 s, in the background |
+| Full reload / start-up | 127 s, then each page computed on first view | ~55 s, in the background |
+
+- **Figures computed in advance.** After every data refresh the server computes the opening view of all 7 pages (40 panels) and keeps the finished, compressed answers in memory; other choices (city/zone, 36-month RFM, 30/365-day production…) follow in the background. `/api/refresh/status` shows how long each step took.
+- **Pages never wait on the database.** Once data is loaded, requests are answered from memory; only the background refresh reads Neon. "Refresh data" and "Full reload" run in the background too, and the page switches to the new figures when they are ready.
+- **The browser loads the other pages quietly** after the first one, so switching pages is instant.
+- **Database reads**: connections are reused (each new one costs ~2 s across regions), all tables are read in parallel (`DB_MAX_CONCURRENT`), and reads run with nested-loop joins off (`PG_DISABLE_NESTLOOP`): the `customeroutstanding` and `supplierpayable` views get a bad plan otherwise (16 s and 9 s instead of ~1 s; same rows).
+- **What still limits refresh time**: the database is in AWS us-east-1 and the app in Bangalore, so reading 5 years of history (~180,000 sales lines) is limited by the network: a full load takes ~35–40 s of download. Hosting the app in the same region as the database (DigitalOcean `nyc`), or the database in Singapore/Mumbai, would cut that the most. Re-reading fewer days per refresh (`DELTA_OVERLAP_DAYS`) also helps.
 
 ## 7. Google Sheets
 

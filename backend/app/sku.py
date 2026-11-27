@@ -98,6 +98,38 @@ def sku_attributes(item, uom, alt_per_unit=None):
             "units_per_box": 1, "kg_per_unit": unit_kg}
 
 
+def upper_or_blank(v):
+    """str(v).upper(), with missing values as ''."""
+    if v is None or v is pd.NA or (isinstance(v, float) and np.isnan(v)):
+        return ""
+    return str(v).upper()
+
+
+def _map_unique(fn, *cols):
+    """fn applied row by row over cols, but evaluated once per distinct combination of
+    values (item names repeat on hundreds of thousands of lines)."""
+    codes = None
+    uniques = []
+    for c in cols:
+        k, u = pd.factorize(pd.Series(c).astype(object), use_na_sentinel=True)  # missing -> -1
+        k = k.astype(np.int64) + 1                                               # missing -> 0
+        uniques.append(np.concatenate([np.array([None], dtype=object), np.asarray(u, dtype=object)]))
+        codes = k if codes is None else codes * (len(u) + 1) + k
+    combo = np.unique(codes)
+    # decode each distinct combination back into its column values
+    sizes = [len(u) for u in uniques]
+    vals = []
+    for code in combo:
+        parts = []
+        for size in reversed(sizes):
+            code, r = divmod(int(code), size)
+            parts.append(r)
+        vals.append(fn(*[u[p] for u, p in zip(uniques, reversed(parts))]))
+    out = np.empty(len(combo), dtype=object)
+    out[:] = vals
+    return out[np.searchsorted(combo, codes)]
+
+
 def enrich(df, item_col="stockitemname", group_col="stockgroupl1", uom_col="actualuom",
            qty_col="quantity", altqty_col="altquantity"):
     """Add oil_family, pack_type, pack_size, kg_per_unit and kg columns to a line-level frame."""
@@ -110,7 +142,9 @@ def enrich(df, item_col="stockitemname", group_col="stockgroupl1", uom_col="actu
     alt = pd.to_numeric(df.get(altqty_col), errors="coerce") if altqty_col in df else pd.Series(np.nan, index=df.index)
     alt_per = (alt.abs() / q.abs()).where(q.abs() > 0)
     # one units-per-box value per item (most common ratio), so lines without altqty still convert
-    tmp = pd.DataFrame({"item": df[item_col].map(_clean), "uom": df[uom_col].map(_clean).str.upper(), "ap": alt_per.round(0)})
+    tmp = pd.DataFrame({"item": _map_unique(_clean, df[item_col].values),
+                        "uom": _map_unique(lambda u: _clean(u).upper(), df[uom_col].values),
+                        "ap": alt_per.round(0).values}, index=df.index)
     upb = (tmp[tmp.ap > 1].groupby(["item", "uom"]).ap.agg(lambda s: s.mode().iloc[0]))
     keys = tmp[["item", "uom"]].drop_duplicates()
     rows = []
@@ -123,6 +157,7 @@ def enrich(df, item_col="stockitemname", group_col="stockgroupl1", uom_col="actu
     df["pack_type"] = merged["pack_type"]
     df["pack_size"] = merged["pack_size"]
     df["kg_per_unit"] = pd.to_numeric(merged["kg_per_unit"], errors="coerce")
-    df["oil_family"] = [oil_family(g, i) for g, i in zip(df.get(group_col, pd.Series("", index=df.index)), df[item_col])]
+    groups = df[group_col].values if group_col in df else np.full(len(df), "", dtype=object)
+    df["oil_family"] = _map_unique(oil_family, groups, df[item_col].values)
     df["kg"] = q * df["kg_per_unit"]
     return df

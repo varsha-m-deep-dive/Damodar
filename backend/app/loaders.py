@@ -2,12 +2,15 @@
 here, so the business logic is the same whether data comes from Postgres or (demo mode)
 from the Excel extract."""
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
-from . import config, sql, sku
+from . import config, db, sql, sku
 from .db import cached, delta_query, query_df
 
 NULL_TOKENS = {"[NULL]", "NULL", "None", "nan", "NaN", ""}
@@ -22,11 +25,27 @@ def clean_frame(df: pd.DataFrame, date_cols=(), num_cols=()) -> pd.DataFrame:
             df[c] = col.where(~col.isin(NULL_TOKENS) & col.notna(), None)
     for c in date_cols:
         if c in df:
-            df[c] = pd.to_datetime(df[c].astype(str).str[:10], errors="coerce")
+            df[c] = _to_dates(df[c])
     for c in num_cols:
         if c in df:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
     return df
+
+
+def _to_dates(col):
+    """Date part of each value as datetime64[us]; unparseable values become NaT. The views
+    cast dates with ::date, so values are usually date objects: those are converted directly
+    (the text route below handles anything else, e.g. the Excel extract)."""
+    if pd.api.types.infer_dtype(col, skipna=True) in ("date", "empty"):
+        return pd.to_datetime(col, errors="coerce").astype("datetime64[us]")
+    return pd.to_datetime(col.astype(str).str[:10], errors="coerce")
+
+
+def _contains(col, pattern):
+    """col.fillna('').str.upper().str.contains(pattern), worked out once per distinct value."""
+    rx = re.compile(pattern)
+    return pd.Series(sku._map_unique(lambda v: bool(rx.search(sku.upper_or_blank(v))), col.values),
+                     index=col.index, dtype=bool)
 
 
 def fix_due_dates(df):
@@ -56,6 +75,75 @@ def _params(**kw):
     p = {"company_re": config.COMPANY_INCLUDE_REGEX}
     p.update(kw)
     return p
+
+
+# ------------------------------------------------------------------ raw reads (database)
+# How each loader reads its rows. Kept apart from the processing so a refresh can send all
+# the reads to the database at once (they mostly wait on the network) and then process the
+# tables one at a time (keeps peak memory as before).
+def _sales_sql():
+    return sql.SALES.format(route=_dim(config.DIM_ROUTE), city=_dim(config.DIM_CITY),
+                            agent=_dim(config.DIM_AGENT), zone=_dim(config.DIM_ZONE))
+
+
+RAW = {
+    "sales": lambda: delta_query("sales", _sales_sql(), _params(
+        start=history_start(), discount_ledgers=list(config.DISCOUNT_LEDGERS)), "date"),
+    "outstanding": lambda: query_df(sql.OUTSTANDING, {"company": current_company()}),
+    "payables": lambda: query_df(sql.PAYABLES, {"company": current_company()}),
+    "customer_master": lambda: query_df(sql.CUSTOMER_MASTER, {"company": current_company()}),
+    "billwise": lambda: delta_query("billwise", sql.BILLWISE, _params(start=history_start()), "voucherdate"),
+    "purchases": lambda: delta_query("purchases", sql.PURCHASES, _params(start=history_start()), "date"),
+    "production": lambda: delta_query("production", sql.PRODUCTION, _params(start=history_start(2)), "date"),
+    "bom": lambda: query_df(sql.BOM, {"company": current_company()}),
+    "closing_stock": lambda: query_df(sql.CLOSING_STOCK, {"company": current_company()}),
+    "orders": lambda: delta_query("orders", sql.ORDERS, _params(start=history_start(1)), "date"),
+    "voucher_headers": lambda: delta_query("voucher_headers", sql.VOUCHER_HEADERS, _params(start=history_start(1)), "date"),
+}
+_prefetched = {}
+_prefetched_lock = threading.Lock()
+read_seconds = {}  # how long each table's last parallel read took (shown in /api/refresh/status)
+
+
+def _fetch(name):
+    """Raw rows for a loader: from the current refresh's parallel read if it has them, else read now."""
+    with _prefetched_lock:
+        if name in _prefetched:
+            return _prefetched.pop(name)
+    return RAW[name]()
+
+
+def prefetch_raw(fresh_after):
+    """Read, in parallel, the raw rows of every loader whose data is older than fresh_after
+    (the loaders then pick them up). Companies goes first: the other reads depend on it."""
+    if config.DEMO_EXCEL:
+        return
+    companies()
+    names = [n for n in RAW if db.loaded_at(n) is None or db.loaded_at(n) < fresh_after]
+    if not names:
+        return
+
+    def read(name):
+        t = time.time()
+        try:
+            df = RAW[name]()
+            read_seconds[name] = round(time.time() - t, 2)
+        except Exception as e:  # the loader will try again and report the error
+            print(f"parallel read of {name} failed: {type(e).__name__}: {e}")
+            return
+        with _prefetched_lock:
+            _prefetched[name] = df
+
+    with ThreadPoolExecutor(max_workers=max(1, config.DB_MAX_CONCURRENT), thread_name_prefix="db-read") as ex:
+        list(ex.map(read, names))
+
+
+def drop_prefetched():
+    with _prefetched_lock:
+        _prefetched.clear()
+
+
+prefetch_raw.cleanup = drop_prefetched  # db.refresh drops anything a loader did not use
 
 
 # ------------------------------------------------------------------ demo (Excel) source
@@ -141,16 +229,13 @@ def sales() -> pd.DataFrame:
             keep = df.ledgergroupl1.eq(config.SALES_LEDGER_GROUP) | df.ledgername.isin(config.DISCOUNT_LEDGERS)
             df = df[keep]
         else:
-            q = sql.SALES.format(route=_dim(config.DIM_ROUTE), city=_dim(config.DIM_CITY),
-                                 agent=_dim(config.DIM_AGENT), zone=_dim(config.DIM_ZONE))
-            df = delta_query("sales", q, _params(start=history_start(), discount_ledgers=list(config.DISCOUNT_LEDGERS)), "date")
+            df = _fetch("sales")
         df = clean_frame(df, date_cols=["date"], num_cols=["quantity", "altquantity", "amount"])
         df = df[df.companyname.str.contains(config.COMPANY_INCLUDE_REGEX, regex=True, na=False)]
         df = dedupe_companies(df)
         excl_l = "|".join(config.EXCLUDE_SALES_LEDGER_PATTERNS)
         excl_v = "|".join(config.EXCLUDE_VOUCHER_TYPE_PATTERNS)
-        bad = df.ledgername.fillna("").str.upper().str.contains(excl_l) | \
-            df.vouchertypename.fillna("").str.upper().str.contains(excl_v)
+        bad = _contains(df.ledgername, excl_l) | _contains(df.vouchertypename, excl_v)
         df = df[~bad]
         df["is_discount"] = df.ledgername.isin(config.DISCOUNT_LEDGERS)
         if not config.INCLUDE_DISCOUNTS_IN_NET_SALES:
@@ -158,7 +243,7 @@ def sales() -> pd.DataFrame:
         df["is_credit_note"] = df.vouchertype.eq("Credit Note")
         df["party"] = df.partyledgername.fillna("(no party)")
         df["is_cash"] = df.partygroupl2.isin(config.CASH_PARTY_GROUPS) | \
-            df.party.str.upper().str.contains(config.CASH_PARTY_NAME_PATTERN, regex=True, na=False)
+            _contains(df.party, config.CASH_PARTY_NAME_PATTERN)
         for c in ("route", "city", "agent", "zone"):
             df[c] = df[c].fillna("(not set)")
         df = sku.enrich(df)
@@ -174,7 +259,7 @@ def outstanding() -> pd.DataFrame:
             df = _demo_sheet("CustomerOutstanding")
             df = df[df.companyname == current_company()]
         else:
-            df = query_df(sql.OUTSTANDING, {"company": current_company()})
+            df = _fetch("outstanding")
         df = clean_frame(df, date_cols=["billdate", "duedate", "lastagnstdate"],
                          num_cols=["originalamount", "adjustedamount", "pendingamount",
                                    "daysfrombilldate", "daysfromduedate"])
@@ -189,7 +274,7 @@ def payables() -> pd.DataFrame:
             df = _demo_sheet("SupplierPayable")
             df = df[df.companyname == current_company()]
         else:
-            df = query_df(sql.PAYABLES, {"company": current_company()})
+            df = _fetch("payables")
         df = clean_frame(df, date_cols=["billdate", "duedate", "lastagnstdate"],
                          num_cols=["originalamount", "adjustedamount", "pendingamount",
                                    "daysfrombilldate", "daysfromduedate"])
@@ -205,7 +290,7 @@ def billwise() -> pd.DataFrame:
         if config.DEMO_EXCEL:
             df = _demo_billwise()
         else:
-            df = delta_query("billwise", sql.BILLWISE, _params(start=history_start()), "voucherdate")
+            df = _fetch("billwise")
         df = clean_frame(df, date_cols=["voucherdate", "billdate", "duedate"], num_cols=["billlineamount"])
         df["billname"] = df.billname.astype(str)
         df = fix_due_dates(df)
@@ -274,7 +359,7 @@ def customer_master() -> pd.DataFrame:
             cols = [c for c in ("ledgerguid", "ledgername", "creditlimit", "creditperiod") if c in df]
             df = df[cols]
         else:
-            df = query_df(sql.CUSTOMER_MASTER, {"company": current_company()})
+            df = _fetch("customer_master")
         df = clean_frame(df)
         if "creditlimit" in df:
             df["creditlimit"] = pd.to_numeric(df.creditlimit.astype(str).str.replace(r"[^\d.\-]", "", regex=True),
@@ -295,7 +380,7 @@ def purchases() -> pd.DataFrame:
             df = df[df.vouchertype.isin(["Purchase", "Debit Note"]) & ~df.ispartyledger.astype(bool)
                     & df.ledgergroupl1.eq("Purchase Accounts")]
         else:
-            df = delta_query("purchases", sql.PURCHASES, _params(start=history_start()), "date")
+            df = _fetch("purchases")
         df = clean_frame(df, date_cols=["date"], num_cols=["quantity", "amount"])
         df = dedupe_companies(df)
         # Purchase lines are debits (negative in Tally): make value and quantity positive
@@ -317,7 +402,7 @@ def orders() -> pd.DataFrame:
             df = df[df.vouchertype.eq("Sales Order") |
                     (df.vouchertype.eq("Sales") & ~bl.isin(["", "Not Applicable", "[NULL]"]))]
         else:
-            df = delta_query("orders", sql.ORDERS, _params(start=history_start(1)), "date")
+            df = _fetch("orders")
         df = clean_frame(df, date_cols=["date", "orderduedate", "preclosuredate"], num_cols=["quantity", "amount"])
         df = dedupe_companies(df)
         df["qty"] = df.quantity.abs()
@@ -332,7 +417,7 @@ def production() -> pd.DataFrame:
         if config.DEMO_EXCEL:
             df = _demo_sheet("Production")
         else:
-            df = delta_query("production", sql.PRODUCTION, _params(start=history_start(2)), "date")
+            df = _fetch("production")
         df = clean_frame(df, date_cols=["date"], num_cols=["quantity"])
         df = dedupe_companies(df)
         df["quantity"] = df.quantity.abs()
@@ -349,7 +434,7 @@ def bom() -> pd.DataFrame:
             df = df.sort_values("componentstockitemname").drop_duplicates(
                 ["stockitemguid", "bomname", "componentserial"])
         else:
-            df = query_df(sql.BOM, {"company": current_company()})
+            df = _fetch("bom")
         return clean_frame(df, num_cols=["qty", "headeritemqty", "headeritemaltqty"])
     return cached("bom", load)
 
@@ -360,7 +445,7 @@ def closing_stock() -> pd.DataFrame:
             df = _demo_sheet("ClosingStock")
             df = df[df.companyname == current_company()]
         else:
-            df = query_df(sql.CLOSING_STOCK, {"company": current_company()})
+            df = _fetch("closing_stock")
         return clean_frame(df, num_cols=["closingqty"])
     return cached("closing_stock", load)
 
@@ -373,7 +458,7 @@ def voucher_headers() -> pd.DataFrame:
                     "vouchertypename", "voucherno", "enteredby", "partyledgername"]
             df = df[[c for c in cols if c in df]].drop_duplicates("voucherid")
         else:
-            df = delta_query("voucher_headers", sql.VOUCHER_HEADERS, _params(start=history_start(1)), "date")
+            df = _fetch("voucher_headers")
         df = clean_frame(df, date_cols=["date"])
         df["vouchermasterid"] = pd.to_numeric(df.vouchermasterid, errors="coerce")
         return df
@@ -385,3 +470,8 @@ def data_as_of() -> pd.Timestamp:
     if config.DEMO_EXCEL:
         return pd.Timestamp(sales().date.max()).normalize()
     return pd.Timestamp(date.today())
+
+
+# Everything the background refresh loads, in order (companies first: the others use it).
+ALL = [companies, sales, outstanding, payables, customer_master, billwise, purchases, production,
+       bom, closing_stock, orders, voucher_headers]

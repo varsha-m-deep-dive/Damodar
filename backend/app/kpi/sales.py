@@ -151,10 +151,13 @@ def returns_rate(start=None, end=None):
     d = d[~d.is_discount]
 
     def agg(key):
-        g = d.groupby(key).apply(lambda x: pd.Series({
-            "sales": x.loc[~x.is_credit_note, "amount"].sum(),
-            "credit_notes": -x.loc[x.is_credit_note, "amount"].sum(),
-            "credit_note_count": x.loc[x.is_credit_note, "voucherno"].nunique()}), include_groups=False).reset_index()
+        cn, by = d.is_credit_note, d[key]
+        g = pd.DataFrame({
+            "sales": d.amount.where(~cn, 0.0).groupby(by).sum(),
+            "credit_notes": -d.amount.where(cn, 0.0).groupby(by).sum(),
+            "credit_note_count": d.voucherno.where(cn).groupby(by).nunique().astype(float)})
+        g.index.name = key
+        g = g.reset_index()
         g["rate_pct"] = g.credit_notes / g.sales.where(g.sales > 0) * 100
         return g[g.credit_notes != 0].sort_values("credit_notes", ascending=False)
 

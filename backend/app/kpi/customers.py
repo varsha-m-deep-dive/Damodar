@@ -4,9 +4,11 @@ import numpy as np
 import pandas as pd
 
 from .. import config, loaders
+from ..db import memo
 from ..util import records
 
 
+@memo
 def _invoices(as_of):
     s = loaders.sales()
     s = s[(~s.is_cash) & (~s.is_discount) & (s.date <= as_of)]

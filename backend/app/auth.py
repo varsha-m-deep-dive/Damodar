@@ -158,29 +158,67 @@ def _user_to_row(u):
 
 
 class _Store:
-    """Common cache + lock. Subclasses implement _load() -> list[dict] and _save(user, is_new)."""
+    """Common cache + lock. Subclasses implement _load() -> list[dict] and _save(user, is_new).
+
+    Every API request checks its token against this list, so reads never wait on the store
+    once it has been loaded: a list older than TTL is served as is while a background thread
+    re-reads it (stale-while-revalidate). Loads and saves never overlap (_io_lock), so a
+    background read cannot overwrite a change saved through this server."""
     TTL = 30
 
     def __init__(self):
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()      # guards _users / _at
+        self._io_lock = threading.RLock()   # one load or save at a time
         self._users = None
         self._at = 0
+        self._refreshing = False
+
+    def _reload(self):
+        with self._io_lock:
+            users = {u["email"]: u for u in map(_row_to_user, self._load()) if u["email"]}
+            with self._lock:
+                self._users, self._at = users, time.time()
+
+    def _refresh_in_background(self):
+        with self._lock:
+            if self._refreshing:
+                return
+            self._refreshing = True
+
+        def run():
+            try:
+                self._reload()
+            except Exception as e:  # keep serving the last good list
+                print(f"WARNING: user list refresh failed: {e}")
+                with self._lock:
+                    self._at = time.time()  # do not retry on every request
+            finally:
+                with self._lock:
+                    self._refreshing = False
+
+        threading.Thread(target=run, name="user-store-refresh", daemon=True).start()
 
     def all(self):
         with self._lock:
-            if self._users is None or time.time() - self._at > self.TTL:
-                self._users = {u["email"]: u for u in map(_row_to_user, self._load()) if u["email"]}
-                self._at = time.time()
+            users, age = self._users, time.time() - self._at
+        if users is None or self.TTL <= 0:
+            self._reload()  # first use (or a cheap local store): read now
+        elif age > self.TTL:
+            self._refresh_in_background()
+        with self._lock:
             return dict(self._users)
 
     def get(self, email):
         return self.all().get(norm_email(email))
 
     def save(self, user):
-        with self._lock:
+        with self._io_lock:
             is_new = user["email"] not in self.all()
             self._save(user, is_new)
-            self._users[user["email"]] = user
+            with self._lock:
+                self._users[user["email"]] = user
+            if is_new and self.TTL > 0:
+                self._reload()  # learn the new row number
 
 
 class SheetStore(_Store):
@@ -197,9 +235,15 @@ class SheetStore(_Store):
         return ws
 
     def _load(self):
-        ws = self._ws()
+        ws = getattr(self, "_ws_cache", None)
+        try:
+            values = ws.get_all_values() if ws else None
+        except Exception:  # handle went stale: open the sheet again
+            values = None
+        if values is None:
+            ws = self._ws()  # opens the sheet and checks the header row (3 API calls)
+            values = ws.get_all_values()
         self._ws_cache = ws
-        values = ws.get_all_values()
         rows = values[1:]
         self._row_index = {}
         out = []
@@ -214,8 +258,7 @@ class SheetStore(_Store):
     def _save(self, user, is_new):
         ws = getattr(self, "_ws_cache", None) or self._ws()
         if is_new:
-            ws.append_row(_user_to_row(user), value_input_option="RAW")
-            self._at = 0  # re-read to learn the new row number
+            ws.append_row(_user_to_row(user), value_input_option="RAW")  # save() re-reads for the row number
         else:
             i = self._row_index[user["email"]]
             ws.update(values=[_user_to_row(user)], range_name=f"A{i}", raw=True)

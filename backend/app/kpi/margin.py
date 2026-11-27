@@ -54,9 +54,10 @@ def order_book(as_of=None, fill_window_days=90):
     so = o[o.vouchertype == "Sales Order"]
     if so.empty:
         return {"rows": [], "note": "No sales orders found."}
+    so = so.assign(_preclosed=so.preclosereason.notna())
     ordered = so.groupby(["voucherno", "stockitemname"]).agg(
         order_date=("date", "min"), party=("partyledgername", "first"), ordered_qty=("qty", "sum"),
-        order_value=("value", "sum"), due=("orderduedate", "min"), preclosed=("preclosereason", lambda x: x.notna().any())).reset_index()
+        order_value=("value", "sum"), due=("orderduedate", "min"), preclosed=("_preclosed", "any")).reset_index()
     inv = o[o.vouchertype == "Sales"].groupby(["batchlineorderno", "stockitemname"]).agg(
         invoiced_qty=("qty", "sum"), last_invoice=("date", "max")).reset_index().rename(columns={"batchlineorderno": "voucherno"})
     m = ordered.merge(inv, on=["voucherno", "stockitemname"], how="left")
@@ -70,7 +71,7 @@ def order_book(as_of=None, fill_window_days=90):
     m["filled_qty"] = np.minimum(m.invoiced_qty, m.ordered_qty)
     win = m[(m.order_date > as_of - pd.Timedelta(days=fill_window_days)) & (m.days_past_due >= 0)]
     fill_qty = float(win.filled_qty.sum() / win.ordered_qty.sum() * 100) if win.ordered_qty.sum() else None
-    by_order = win.groupby("voucherno").apply(lambda x: (x.filled_qty >= x.ordered_qty).all(), include_groups=False)
+    by_order = (win.filled_qty >= win.ordered_qty).groupby(win.voucherno).all()
     open_ = m[m.pending_qty > 0]
     by_sku = win.groupby("stockitemname").agg(ordered=("ordered_qty", "sum"), filled=("filled_qty", "sum")).reset_index()
     by_sku["fill_rate_pct"] = by_sku.filled / by_sku.ordered * 100

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .. import config, loaders
+from ..db import memo
 from ..util import records
 
 BUCKETS = [(-10**6, 0, "Not due"), (1, 30, "1-30 days"), (31, 60, "31-60 days"), (61, 90, "61-90 days"),
@@ -72,6 +73,7 @@ def summary(as_of=None):
 
 
 # ------------------------------------------------------------------ payment behaviour
+@memo
 def settlements(side="debtor", as_of=None, days=365):
     """One row per settlement line (receipt/payment against a bill) with days from bill
     date and days past due date."""
@@ -99,6 +101,7 @@ def _wavg(x, w):
     return float((x * w).sum() / w.sum()) if w.sum() else None
 
 
+@memo
 def pay_stats(side="debtor", as_of=None):
     """Per-party payment behaviour: weighted average days to pay, median, p75, delay vs terms."""
     as_of = pd.Timestamp(as_of) if as_of else loaders.data_as_of()
@@ -107,17 +110,30 @@ def pay_stats(side="debtor", as_of=None):
         return pd.DataFrame(columns=["ledgername", "avg_days_to_pay", "median_days_to_pay", "p75_days_to_pay",
                                      "avg_delay_days", "paid_365d", "settlements", "recent_delay", "older_delay"])
     recent = as_of - pd.Timedelta(days=90)
-    g = st.groupby("ledgername").apply(lambda x: pd.Series({
-        "avg_days_to_pay": _wavg(x.days_to_pay, x.paid),
-        "median_days_to_pay": float(x.days_to_pay.median()),
-        "p75_days_to_pay": float(x.days_to_pay.quantile(0.75)),
-        "avg_delay_days": _wavg(x.delay, x.paid),
-        "terms_days": float(x.bill_credit_days.median()) if x.bill_credit_days.notna().any() else np.nan,
-        "paid_365d": float(x.paid.sum()), "settlements": int(len(x)),
-        "recent_delay": _wavg(x.delay[x.voucherdate > recent], x.paid[x.voucherdate > recent]),
-        "older_delay": _wavg(x.delay[x.voucherdate <= recent], x.paid[x.voucherdate <= recent]),
-    }), include_groups=False).reset_index()
-    return g
+    st = st[st.ledgername.notna()]
+    is_recent = st.voucherdate > recent
+    by = st.ledgername
+    paid, dtp, delay = st.paid, st.days_to_pay, st.delay
+
+    def wavg(x, w):  # per party: sum(x * w) / sum(w), missing when the weights sum to 0
+        num = (x * w).groupby(by).sum()
+        den = w.groupby(by).sum()
+        return num / den.where(den != 0)
+
+    grp = dtp.groupby(by)
+    g = pd.DataFrame({
+        "avg_days_to_pay": wavg(dtp, paid),
+        "median_days_to_pay": grp.median().astype(float),
+        "p75_days_to_pay": grp.quantile(0.75).astype(float),
+        "avg_delay_days": wavg(delay, paid),
+        "terms_days": st.bill_credit_days.astype(float).groupby(by).median(),
+        "paid_365d": paid.groupby(by).sum().astype(float),
+        "settlements": grp.size().astype(float),
+        "recent_delay": wavg(delay.where(is_recent, 0.0), paid.where(is_recent, 0.0)),
+        "older_delay": wavg(delay.where(~is_recent, 0.0), paid.where(~is_recent, 0.0)),
+    })
+    g.index.name = "ledgername"
+    return g.reset_index()
 
 
 def days_to_pay(as_of=None):
@@ -158,6 +174,7 @@ def collections_vs_billing(as_of=None, months=6):
 
 
 # ------------------------------------------------------------------ risk
+@memo
 def risk_scores(as_of=None):
     as_of = pd.Timestamp(as_of) if as_of else loaders.data_as_of()
     o = _open_bills(as_of)
@@ -210,6 +227,7 @@ def _prob(dpd):
     return config.COLLECTION_PROBABILITY[-1][1]
 
 
+@memo
 def predicted_payments(as_of=None):
     """Predicted payment date per open bill."""
     as_of = pd.Timestamp(as_of) if as_of else loaders.data_as_of()

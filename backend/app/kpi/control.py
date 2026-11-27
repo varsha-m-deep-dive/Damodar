@@ -11,6 +11,28 @@ def _robust_z(x, med, mad):
     return (x - med) / (1.4826 * mad.replace(0, np.nan))
 
 
+class _Row(dict):
+    __getattr__ = dict.__getitem__
+
+
+def _window_refs(g, as_of, days, window_days):
+    """For each line of g dated in the last `days`, in g's order: (position, rates of the
+    same item's other lines dated within ±window_days of it, inclusive)."""
+    dates = g.date.values
+    rates = g.rate.to_numpy(dtype=float)
+    order = np.argsort(dates, kind="stable")
+    sd, sr = dates[order], rates[order]
+    pos_sorted = np.empty(len(order), dtype=np.int64)
+    pos_sorted[order] = np.arange(len(order))
+    w = np.timedelta64(window_days, "D")
+    lo = np.searchsorted(sd, dates - w, side="left")
+    hi = np.searchsorted(sd, dates + w, side="right")
+    recent = dates > np.datetime64(as_of - pd.Timedelta(days=days))
+    for i in np.flatnonzero(recent):
+        p = pos_sorted[i]
+        yield i, np.concatenate([sr[lo[i]:p], sr[p + 1:hi[i]]])
+
+
 def rate_outliers(as_of=None, days=90, window_days=30):
     """Sales lines whose rate per unit is far from the same SKU's median rate in the
     surrounding ±window_days (robust z-score), plus the same check on purchase rates."""
@@ -24,13 +46,13 @@ def rate_outliers(as_of=None, days=90, window_days=30):
         g = g.sort_values("date")
         if len(g) < 8:
             continue
-        for idx, r in g[g.date > as_of - pd.Timedelta(days=days)].iterrows():
-            ref = g[(g.date >= r.date - pd.Timedelta(days=window_days)) & (g.date <= r.date + pd.Timedelta(days=window_days))
-                    & (g.index != idx)].rate
+        cols = {c: (g[c].tolist() if c == "date" else g[c].to_numpy()) for c in ("date", "voucherno", "party", "quantity", "rate")}
+        for i, ref in _window_refs(g, as_of, days, window_days):
             if len(ref) < 5:
                 continue
-            med = ref.median()
-            mad = (ref - med).abs().median()
+            r = _Row({c: v[i] for c, v in cols.items()})
+            med = float(np.median(ref))
+            mad = float(np.median(np.abs(ref - med)))
             z = (r.rate - med) / (1.4826 * mad) if mad > 0 else (0 if r.rate == med else np.inf * np.sign(r.rate - med))
             dev = (r.rate / med - 1) * 100 if med else None
             if abs(z) > config.OUTLIER_MAD_K and dev is not None and abs(dev) > 3:
@@ -43,12 +65,12 @@ def rate_outliers(as_of=None, days=90, window_days=30):
     for item, g in pu.groupby("stockitemname"):
         if len(g) < 5:
             continue
-        for idx, r in g[g.date > as_of - pd.Timedelta(days=days)].iterrows():
-            ref = g[(g.date >= r.date - pd.Timedelta(days=window_days)) & (g.date <= r.date + pd.Timedelta(days=window_days))
-                    & (g.index != idx)].rate
+        cols = {c: (g[c].tolist() if c == "date" else g[c].to_numpy()) for c in ("date", "voucherno", "supplier", "qty", "rate")}
+        for i, ref in _window_refs(g, as_of, days, window_days):
             if len(ref) < 4:
                 continue
-            med = ref.median()
+            r = _Row({c: v[i] for c, v in cols.items()})
+            med = float(np.median(ref))
             dev = (r.rate / med - 1) * 100 if med else None
             if dev is not None and abs(dev) > 8:
                 rows.append({"type": "Purchase rate", "date": r.date, "voucherno": r.voucherno, "party": r.supplier,

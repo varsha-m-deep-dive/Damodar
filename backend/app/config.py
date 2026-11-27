@@ -32,14 +32,24 @@ PG = {
 }
 PG_SCHEMA = _env("PGSCHEMA", "public")          # schema that holds the views
 CACHE_TTL_SECONDS = _env("CACHE_TTL_SECONDS", 900, int)
-DB_MAX_CONCURRENT = _env("DB_MAX_CONCURRENT", 2, int)   # queries running at once
+DB_MAX_CONCURRENT = _env("DB_MAX_CONCURRENT", 4, int)   # queries running at once (a refresh reads tables in parallel)
 DB_RETRIES = _env("DB_RETRIES", 2, int)                 # retries after a dropped connection
+# Read queries run with nested-loop joins off: the outstanding/payable views otherwise get a
+# plan that is ~15x slower (16 s vs 1 s). Results are identical either way.
+PG_DISABLE_NESTLOOP = _env("PG_DISABLE_NESTLOOP", "1") not in ("0", "false", "False", "no")
 WARM_INTERVAL_SECONDS = _env("WARM_INTERVAL_SECONDS", 300, int)  # background preload/refresh; 0 = off
 
 # Delta refresh: after the first full load, history tables re-read only recent rows.
 DELTA_ENABLED = _env("DELTA_ENABLED", "1") not in ("0", "false", "False", "no")
 DELTA_OVERLAP_DAYS = _env("DELTA_OVERLAP_DAYS", 45, int)        # recent days re-read every refresh
-DELTA_FULL_RELOAD_HOURS = _env("DELTA_FULL_RELOAD_HOURS", 24, float)  # full reload at least this often
+# Re-read all history automatically this often; 0 = only when an admin presses "Full reload"
+DELTA_FULL_RELOAD_HOURS = _env("DELTA_FULL_RELOAD_HOURS", 0, float)
+# Where history tables are saved so a restart continues with a delta read ("" = do not save)
+_raw_dir = os.getenv("RAW_CACHE_DIR")
+if _raw_dir is None:
+    RAW_CACHE_DIR = Path(__file__).resolve().parents[1] / "datacache"
+else:
+    RAW_CACHE_DIR = Path(_raw_dir) if _raw_dir.strip() else None
 
 # ---------------------------------------------------------------- authentication
 AUTH_SECRET = _env("AUTH_SECRET")                 # long random string; signs login tokens

@@ -8,3 +8,6 @@ frontend/dist/
 
 backend/data/users.local.json
 *service-account*.json
+
+# history tables saved by the server between restarts
+backend/datacache/

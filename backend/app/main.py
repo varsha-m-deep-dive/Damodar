@@ -9,12 +9,13 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import auth, config, gsheets, sheets_export
-from .api import ROUTES, handle
+from .api import ROUTES, respond
 
 app = FastAPI(title="Damodara Oil Mill – KPI dashboard API", version="1.1")
 
@@ -42,6 +43,8 @@ async def require_login(request: Request, call_next):
 
 
 # Added after the auth middleware so it wraps it: 401s still carry CORS headers.
+# KPI tables can be a few hundred KB of JSON; compressed they are ~10x smaller.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 app.add_middleware(CORSMiddleware, allow_origins=config.ALLOWED_ORIGINS, allow_methods=["GET", "POST"],
                    allow_headers=["Authorization", "Content-Type"], max_age=600)
 
@@ -161,8 +164,8 @@ async def sheets_run(request: Request):
 # ------------------------------------------------------------------ KPI routes
 def _make(path):
     async def endpoint(request: Request):
-        status, body = await run_in_threadpool(handle, path, request.query_params)
-        return JSONResponse(body, status_code=status)
+        status, body = await run_in_threadpool(respond, path, request.query_params)
+        return Response(body, status_code=status, media_type="application/json")
     endpoint.__name__ = path.strip("/").replace("/", "_").replace("-", "_")
     return endpoint
 
@@ -180,9 +183,8 @@ async def _startup():
             print(f"WARNING: user store not ready: {e}")
     sheets_export.start_scheduler()
     from . import db, loaders
-    db.start_warmer([loaders.companies, loaders.sales, loaders.outstanding, loaders.payables,
-                     loaders.customer_master, loaders.billwise, loaders.purchases, loaders.production,
-                     loaders.bom, loaders.closing_stock, loaders.orders, loaders.voucher_headers])
+    from .api import precompute
+    db.start_warmer(loaders.ALL, before=loaders.prefetch_raw, after=precompute)
 
 
 _dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"

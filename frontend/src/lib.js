@@ -26,9 +26,10 @@ function sessionExpired() {
 }
 
 const RETRY_STATUS = new Set([502, 503, 504])
-const MAX_RETRIES = 8          // ~4 minutes: covers the first data load after a server restart
-const RETRY_WAIT_MS = 30000
-const wait = (ms) => new Promise((res) => setTimeout(res, ms))
+const MAX_RETRIES = 20         // ~4 minutes: covers the first data load after a server restart
+// Short waits first (a blip clears in a second or two), then every 15 s.
+const retryWait = (attempt) => Math.min(15000, 1000 * 2 ** attempt)
+export const wait = (ms) => new Promise((res) => setTimeout(res, ms))
 
 async function request(url, opts = {}) {
   const headers = { ...(opts.headers || {}) }
@@ -40,13 +41,13 @@ async function request(url, opts = {}) {
       r = await fetch(url, { ...opts, headers })
     } catch (e) {  // network error / gateway closed the connection
       if (!isGet || attempt >= MAX_RETRIES) throw e
-      await wait(RETRY_WAIT_MS)
+      await wait(retryWait(attempt))
       continue
     }
     // The server keeps loading data after the platform's gateway gives up (504), so asking
     // again shortly afterwards gets the answer from memory.
     if (isGet && RETRY_STATUS.has(r.status) && attempt < MAX_RETRIES) {
-      await wait(RETRY_WAIT_MS)
+      await wait(retryWait(attempt))
       continue
     }
     break
@@ -74,6 +75,19 @@ export function postApi(path, data = {}) {
 }
 
 export function clearClientCache() { cache.clear() }
+
+/** Fetch endpoints in the background, a few at a time, so other pages open instantly.
+ *  Failures are ignored (the page will ask again when opened). */
+export async function prefetch(requests, concurrency = 3) {
+  const queue = requests.filter(([path, params]) => !cache.has(apiUrl(path, params)))
+  const run = async () => {
+    while (queue.length) {
+      const [path, params] = queue.shift()
+      await fetchApi(path, params).catch(() => {})
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, run))
+}
 
 /** Value that only updates after the input has been still for `ms`. */
 export function useDebounced(value, ms = 600) {

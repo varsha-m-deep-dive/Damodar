@@ -1,5 +1,8 @@
 """One list of API routes, used by FastAPI (main.py). Each handler takes the query-string
 dict and returns a JSON-safe structure."""
+import json
+import threading
+import time
 from datetime import date
 
 from . import config, db, loaders
@@ -31,6 +34,7 @@ def meta(q):
     return {"current_company": loaders.current_company(), "as_of": loaders.data_as_of(),
             "today": date.today(), "demo_mode": bool(config.DEMO_EXCEL),
             "companies": c, "families": config.FORECAST_FAMILIES, "refresh": db.refresh_log,
+            "loading": db.warm_status,
             "settings": {"kg_per_litre": config.KG_PER_LITRE, "route_field": config.DIM_ROUTE,
                          "city_field": config.DIM_CITY, "agent_field": config.DIM_AGENT, "zone_field": config.DIM_ZONE,
                          "history_years": config.HISTORY_YEARS, "company_filter": config.COMPANY_INCLUDE_REGEX}}
@@ -43,15 +47,26 @@ def health(q):
 
 
 def clear_cache(q):
+    """Start a data refresh in the background and return at once. The dashboard keeps
+    showing the current figures and polls /api/refresh/status until it is done."""
     full = str(q.get("full", "")).lower() in ("1", "true", "yes")
-    db.clear_cache(full=full)
-    return {"ok": True, "full": full}
+    # A refresh already running may have read the database before this click, so queue
+    # another one: db.refresh runs them one after the other.
+    if not db.warm_status.get("queued"):
+        db.warm_status["queued"] = True
+        threading.Thread(target=refresh_data, kwargs={"full": full}, name="manual-refresh", daemon=True).start()
+    return {"ok": True, "full": full, "started": True, "status": db.warm_status}
+
+
+def refresh_status(q):
+    return {"status": db.warm_status, "refresh": db.refresh_log, "read_seconds": loaders.read_seconds}
 
 
 ROUTES = {
     "/api/meta": meta,
     "/api/health": health,
     "/api/cache/clear": clear_cache,
+    "/api/refresh/status": refresh_status,
     # sales
     "/api/sales/overview": lambda q: sales.overview(_d(q, "as_of")),
     "/api/sales/realisation": lambda q: sales.realisation(_d(q, "start"), _d(q, "end")),
@@ -103,7 +118,7 @@ ROUTES = {
 }
 
 
-def handle(path, query):
+def _compute(path, query):
     """Run a route and return (status, body)."""
     fn = ROUTES.get(path)
     if fn is None:
@@ -114,3 +129,171 @@ def handle(path, query):
         import traceback
         traceback.print_exc()
         return 500, {"error": f"{type(e).__name__}: {e}"}
+
+
+# ------------------------------------------------------------------ KPI result cache
+# A KPI is computed once per data version (and day) and served from memory as ready JSON
+# bytes until the data changes. After each data refresh, `precompute` rebuilds the default
+# view of every page plus anything requested in the last hour, so pages open instantly.
+# A request that finds a result from older data gets that result at once while the new
+# one is computed in the background; only a never-seen request waits for the computation.
+UNCACHED = {"/api/meta", "/api/health", "/api/cache/clear", "/api/refresh/status"}
+IGNORED_PARAMS = {"t", "r"}  # cache-busting params the dashboard adds
+KEEP_SECONDS = 3600          # keep recomputing a non-default request for this long after its last use
+MAX_ENTRIES = 400
+
+# What each page asks for when it opens (keep in step with frontend/src/pages/*.jsx and
+# PAGE_REQUESTS in frontend/src/App.jsx). A refresh is done once these are rebuilt.
+_WITH_PARAMS = {"/api/sales/dimension", "/api/sales/forecast", "/api/sales/rfm", "/api/cash/forecast",
+                "/api/production/volume", "/api/production/loss", "/api/production/packaging",
+                "/api/production/vs-sales"}
+PAGE_DEFAULTS = [(p, {}) for p in ROUTES if p not in UNCACHED and p not in _WITH_PARAMS] + [
+    ("/api/sales/dimension", {"dim": "route"}),
+    ("/api/sales/forecast", {"horizon": "12", "measure": "net_sales"}),
+    ("/api/sales/rfm", {"months": "12"}),
+    ("/api/cash/forecast", {"opening": "0", "other": "0", "scenario": "last_year"}),
+] + [(f"/api/production/{p}", {"days": "90"}) for p in ("volume", "loss", "packaging", "vs-sales")]
+# Other choices on those pages, rebuilt in the background right after a refresh.
+ALTERNATIVES = [("/api/sales/dimension", {"dim": d}) for d in ("city", "agent", "zone")] + [
+    ("/api/sales/forecast", {"horizon": "12", "measure": "kg"}),
+    ("/api/sales/rfm", {"months": "36"}),
+    ("/api/cash/forecast", {"opening": "0", "other": "0", "scenario": "five_year"}),
+] + [(f"/api/production/{p}", {"days": d}) for p in ("volume", "loss", "packaging", "vs-sales") for d in ("30", "365")]
+DEFAULT_REQUESTS = PAGE_DEFAULTS + ALTERNATIVES
+_PRIORITY = {"/api/sales/overview": 0, "/api/sales/realisation": 1, "/api/sales/mix": 2}  # first page first
+
+_results = {}           # key -> {"version", "day", "status", "body" (JSON bytes), "used"}
+_results_lock = threading.Lock()
+_key_locks = {}
+_pending = set()        # keys queued for background recomputation
+_queue = []
+_queue_cv = threading.Condition()
+
+
+def _norm(query):
+    return tuple(sorted((k, str(v)) for k, v in dict(query).items() if k not in IGNORED_PARAMS and v not in (None, "")))
+
+
+def _stamp():
+    return db.data_version, date.today().isoformat()
+
+
+def _store(key, status, body, stamp):
+    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False, default=str).encode()
+    with _results_lock:
+        old = _results.get(key)
+        _results[key] = {"version": stamp[0], "day": stamp[1], "status": status, "body": payload,
+                         "used": old["used"] if old else time.time()}
+        if len(_results) > MAX_ENTRIES:  # drop the least recently used
+            for k, _ in sorted(_results.items(), key=lambda kv: kv[1]["used"])[:len(_results) - MAX_ENTRIES]:
+                _results.pop(k, None)
+    return payload
+
+
+def _compute_and_store(path, q):
+    key = (path, q)
+    with _results_lock:
+        klock = _key_locks.setdefault(key, threading.Lock())
+    with klock:
+        stamp = _stamp()
+        with _results_lock:
+            e = _results.get(key)
+        if e and (e["version"], e["day"]) == stamp:  # someone computed it while we waited
+            return e["status"], e["body"]
+        status, body = _compute(path, dict(q))
+        if status == 500:  # do not keep errors: the next request tries again
+            return status, json.dumps(body, default=str).encode()
+        return status, _store(key, status, body, stamp)
+
+
+def _worker():
+    while True:
+        with _queue_cv:
+            while not _queue:
+                _queue_cv.wait()
+            key = _queue.pop(0)
+        try:
+            _compute_and_store(*key)
+        except Exception as e:
+            print(f"background KPI computation failed for {key}: {e}")
+        finally:
+            with _queue_cv:
+                _pending.discard(key)
+
+
+def _enqueue(key):
+    with _queue_cv:
+        if key in _pending:
+            return
+        _pending.add(key)
+        _queue.append(key)
+        _queue_cv.notify()
+
+
+threading.Thread(target=_worker, name="kpi-recompute", daemon=True).start()
+
+
+def respond(path, query):
+    """Answer a route as (status, JSON bytes), from the result cache when possible."""
+    if path not in ROUTES:
+        return 404, json.dumps({"error": f"Unknown endpoint {path}"}).encode()
+    q = _norm(query)
+    if path in UNCACHED:
+        status, body = _compute(path, dict(q))
+        return status, json.dumps(body, separators=(",", ":"), ensure_ascii=False, default=str).encode()
+    key = (path, q)
+    with _results_lock:
+        e = _results.get(key)
+        if e:
+            e["used"] = time.time()
+    if e:
+        if (e["version"], e["day"]) != _stamp():
+            _enqueue(key)  # newer data: recompute in the background, answer now
+        return e["status"], e["body"]
+    return _compute_and_store(path, q)
+
+
+def handle(path, query):
+    """Answer a route as (status, JSON-safe dict); used by the Sheets export and tests."""
+    status, body = respond(path, query)
+    return status, json.loads(body)
+
+
+def precompute():
+    """Rebuild the page defaults for the current data (the caller waits for these), then
+    queue the alternative views and anything used in the last hour for the background
+    worker. Their old results are dropped first, so nobody is shown figures from before
+    the refresh: a request that comes before the worker gets there computes the view itself."""
+    t0 = time.time()
+    core = [(p, _norm(q)) for p, q in PAGE_DEFAULTS]
+    with _results_lock:
+        extra = {(p, _norm(q)) for p, q in ALTERNATIVES} | {
+            k for k, e in _results.items() if t0 - e["used"] < KEEP_SECONDS}
+        extra -= set(core)
+        for k in [k for k in _results if k not in extra and k not in core]:
+            _results.pop(k, None)  # not used for an hour
+    n = 0
+    for key in sorted(core, key=lambda k: (_PRIORITY.get(k[0], 9), k)):
+        with _results_lock:
+            e = _results.get(key)
+        if e and (e["version"], e["day"]) == _stamp():
+            continue
+        _compute_and_store(*key)
+        n += 1
+    queued = 0
+    for key in sorted(extra):
+        with _results_lock:
+            e = _results.get(key)
+            if e and (e["version"], e["day"]) == _stamp():
+                continue
+            _results.pop(key, None)
+        _enqueue(key)
+        queued += 1
+    print(f"precomputed {n} page views in {time.time() - t0:.1f}s; {queued} more queued")
+
+
+def refresh_data(full=False):
+    """Re-read the database now (recent rows, or all history when full) and rebuild the
+    KPI results. Old results keep being served until the new ones are ready."""
+    return db.refresh(loaders.ALL, fresh_after=time.time(), full=full, before=loaders.prefetch_raw, after=precompute,
+                      mode="full reload" if full else "refresh")

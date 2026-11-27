@@ -62,3 +62,35 @@ def test_all_routes_on_demo_data():
     for path in ROUTES:
         status, body = handle(path, {})
         assert status == 200, (path, body)
+
+
+def test_user_store_never_waits_on_a_slow_refresh():
+    """Token checks run on every request: once the user list is loaded, an expired list is
+    served at once while a background thread re-reads it."""
+    import time
+    from app import auth
+
+    class SlowStore(auth._Store):
+        TTL = 0.05
+
+        def __init__(self):
+            super().__init__()
+            self.loads = 0
+
+        def _load(self):
+            self.loads += 1
+            if self.loads > 1:
+                time.sleep(0.5)  # e.g. a slow Google Sheets call
+            return [{"email": "a@example.com", "role": "admin", "active": "TRUE"}]
+
+        def _save(self, user, is_new):
+            pass
+
+    s = SlowStore()
+    assert s.get("a@example.com")["role"] == "admin"   # first read loads
+    time.sleep(0.1)                                       # list is now stale
+    t = time.time()
+    assert s.get("a@example.com") is not None
+    assert time.time() - t < 0.2                          # answered without waiting
+    time.sleep(0.7)
+    assert s.loads == 2                                   # and refreshed in the background

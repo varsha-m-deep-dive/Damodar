@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { useApi, fetchApi, clearClientCache, dt, getToken, setToken, num } from './lib.js'
+import { useApi, fetchApi, clearClientCache, prefetch, wait, dt, getToken, setToken, num } from './lib.js'
 import SalesPage from './pages/Sales.jsx'
 import ReceivablesPage from './pages/Receivables.jsx'
 import PayablesPage from './pages/Payables.jsx'
@@ -24,6 +24,24 @@ const EXTRA = [
   { id: 'account', label: 'My account' },
   { id: 'admin', label: 'Users & Sheets', admin: true },
 ]
+
+// What each page asks for when it opens (same paths and params as the pages, in the same
+// order, so they land in the client cache). Fetched in the background after the first page.
+const PAGE_REQUESTS = {
+  sales: [['/sales/overview'], ['/sales/realisation'], ['/sales/mix'],
+    ['/sales/dimension', { dim: 'route' }], ['/sales/top-customers'], ['/sales/route-productivity'], ['/sales/returns'],
+    ['/sales/forecast', { horizon: '12', measure: 'net_sales' }], ['/sales/festivals'], ['/sales/elasticity'],
+    ['/sales/call-list'], ['/sales/lapsed'], ['/sales/churn'], ['/sales/rfm', { months: '12' }], ['/sales/cross-sell']],
+  receivables: [['/receivables/summary'], ['/receivables/collections'], ['/receivables/expected'],
+    ['/receivables/days-to-pay'], ['/receivables/risk'], ['/receivables/priority'],
+    ['/receivables/predicted-dates'], ['/receivables/credit']],
+  payables: [['/payables/summary'], ['/payables/days-to-pay'], ['/payables/concentration'], ['/payables/schedule', { cash: '' }]],
+  cash: [['/cash/forecast', { opening: '0', other: '0', scenario: 'last_year' }]],
+  margin: [['/margin/spread'], ['/margin/orders'], ['/margin/supplier-rates'], ['/margin/buy-timing']],
+  production: [['/production/volume', { days: '90' }], ['/production/loss', { days: '90' }],
+    ['/production/vs-sales', { days: '90' }], ['/production/plan'], ['/production/packaging', { days: '90' }]],
+  control: [['/control/rate-outliers'], ['/control/backdated'], ['/control/packing-loss']],
+}
 
 const fromHash = () => {
   const h = window.location.hash.replace('#', '')
@@ -80,7 +98,9 @@ function Dashboard({ user, onSignOut, onUserChange }) {
   const [page, setPage] = useState(fromHash())
   const [refreshKey, setRefreshKey] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
-  const meta = useApi('/meta', { r: refreshKey })
+  const [elapsed, setElapsed] = useState(0)
+  const [metaTick, setMetaTick] = useState(0)
+  const meta = useApi('/meta', { r: refreshKey, p: metaTick || undefined })
   useEffect(() => {
     const on = () => setPage(fromHash())
     window.addEventListener('hashchange', on)
@@ -90,14 +110,44 @@ function Dashboard({ user, onSignOut, onUserChange }) {
   const extras = EXTRA.filter((p) => !p.admin || isAdmin)
   const current = PAGES.find((p) => p.id === page) || extras.find((p) => p.id === page) || PAGES[0]
 
+  // Once the server has data, quietly load the other pages so switching is instant.
+  const serverReady = !!(meta.data && meta.data.loading && meta.data.loading.cycles > 0)
+  useEffect(() => {  // while the server is still loading after a restart, check again every 5 s
+    if (!meta.data || serverReady || !meta.data.loading) return
+    const t = setTimeout(() => setMetaTick((n) => n + 1), 5000)
+    return () => clearTimeout(t)
+  }, [meta.data, serverReady])
+  useEffect(() => {
+    if (!serverReady) return
+    const t = setTimeout(() => {
+      const order = [page, ...Object.keys(PAGE_REQUESTS).filter((p) => p !== page)]
+      prefetch(order.flatMap((p) => PAGE_REQUESTS[p] || []))
+    }, 1500)  // let the open page's own requests go first
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverReady, refreshKey])
+
+  // The server refreshes in the background while the current figures stay on screen;
+  // the page switches to the new figures once the refresh is done.
   const refresh = async (full) => {
     setRefreshing(true)
-    try { await fetchApi('/cache/clear', { t: Date.now(), full: full ? 1 : undefined }) } catch (e) { /* ignore */ }
+    const t0 = Date.now()
+    try {
+      await fetchApi('/cache/clear', { t: t0, full: full ? 1 : undefined })
+      for (let i = 0; i < 200; i++) {  // gives up after ~5 minutes and shows what the server has
+        await wait(1500)
+        setElapsed(Math.round((Date.now() - t0) / 1000))
+        const r = await fetchApi('/refresh/status', { t: Date.now() })
+        if (!r.status.running && !r.status.queued) break
+      }
+    } catch (e) { /* ignore: show whatever the server has */ }
     clearClientCache()
     setRefreshKey((k) => k + 1)
     setRefreshing(false)
+    setElapsed(0)
   }
   const updated = refreshSummary(meta.data && meta.data.refresh)
+  const startingUp = meta.data && meta.data.loading && meta.data.loading.running && !serverReady
 
   let body
   if (current.id === 'admin') body = <AdminPage me={user} />
@@ -131,7 +181,7 @@ function Dashboard({ user, onSignOut, onUserChange }) {
           {meta.error && <div className="error small">API not reachable: {meta.error}</div>}
           <button className="refresh" onClick={() => refresh(false)} disabled={refreshing}
             title="Reads only new and recently changed entries from Tally">
-            {refreshing ? 'Refreshing…' : 'Refresh data'}
+            {refreshing ? `Refreshing… ${elapsed ? elapsed + ' s' : ''}` : 'Refresh data'}
           </button>
           {isAdmin && (
             <button className="refresh subtle" onClick={() => refresh(true)} disabled={refreshing}
@@ -147,6 +197,7 @@ function Dashboard({ user, onSignOut, onUserChange }) {
       </aside>
       <main key={refreshKey}>
         <h1>{current.label}</h1>
+        {startingUp && <div className="warn">The server has just started and is loading data from Tally. Pages fill in as soon as it is ready.</div>}
         {body}
       </main>
     </div>

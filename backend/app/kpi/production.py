@@ -84,12 +84,16 @@ def packing_loss(as_of=None, days=90):
     v = _loss_by_voucher(p)
     if v.empty:
         return {"rows": [], "note": "No packing vouchers that consume bulk oil in this period."}
-    agg = lambda g: pd.Series({"consumed_kg": g.consumed_kg.sum(), "output_kg": g.output_kg.sum(),
-                               "loss_pct": (g.consumed_kg.sum() - g.output_kg.sum()) / g.consumed_kg.sum() * 100,
-                               "vouchers": len(g)})
-    fam = v.groupby("family").apply(agg, include_groups=False).reset_index()
-    daily = v.groupby("date").apply(agg, include_groups=False).reset_index()
-    monthly = v.assign(month=v.date.dt.to_period("M").dt.to_timestamp()).groupby("month").apply(agg, include_groups=False).reset_index()
+    def agg(key):
+        g = v.groupby(key).agg(consumed_kg=("consumed_kg", "sum"), output_kg=("output_kg", "sum"),
+                               vouchers=("consumed_kg", "size"))
+        g.insert(2, "loss_pct", (g.consumed_kg - g.output_kg) / g.consumed_kg * 100)
+        g["vouchers"] = g.vouchers.astype(float)
+        return g.reset_index()
+
+    fam = agg("family")
+    daily = agg("date")
+    monthly = agg(v.date.dt.to_period("M").dt.to_timestamp().rename("month"))
     exact = (v.loss_pct.abs() < 0.05).mean() * 100
     note = (f"Output oil = units packed × the oil per unit in the BOM (or {config.KG_PER_LITRE} kg per litre). "
             f"{exact:.0f}% of vouchers show almost exactly zero loss: Tally is consuming oil at the BOM standard, "
