@@ -151,7 +151,7 @@ function Dashboard({ user, onSignOut, onUserChange }) {
 
   let body
   if (current.id === 'admin') body = <AdminPage me={user} />
-  else if (current.id === 'account') body = <AccountPage me={user} onChanged={onUserChange} />
+  else if (current.id === 'account') body = <AccountPage me={user} onChanged={onUserChange} onSignOut={onSignOut} />
   else body = <current.Comp />
 
   return (

@@ -77,13 +77,13 @@ def test_user_store_never_waits_on_a_slow_refresh():
             super().__init__()
             self.loads = 0
 
-        def _load(self):
+        def _read(self):
             self.loads += 1
             if self.loads > 1:
                 time.sleep(0.5)  # e.g. a slow Google Sheets call
-            return [{"email": "a@example.com", "role": "admin", "active": "TRUE"}]
+            return {"a@example.com": auth._row_to_user({"email": "a@example.com", "role": "admin", "active": "TRUE"})}
 
-        def _save(self, user, is_new):
+        def _write_all(self, users):
             pass
 
     s = SlowStore()

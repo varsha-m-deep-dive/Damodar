@@ -76,7 +76,8 @@ function Users({ me }) {
                   <td>{u.email}</td>
                   <td>{u.name}</td>
                   <td>
-                    <select value={u.role} disabled={busy || u.email === me.email}
+                    <select value={u.role} disabled={busy || u.email === me.email || u.role === 'admin'}
+                      title={u.role === 'admin' ? 'Only this person can remove their own admin access' : undefined}
                       onChange={(e) => act(() => postApi('/admin/users/update', { email: u.email, role: e.target.value }))}>
                       <option value="viewer">Viewer</option><option value="admin">Admin</option>
                     </select>
@@ -91,10 +92,10 @@ function Users({ me }) {
                       onClick={() => act(async () => ({ ...(await postApi('/admin/users/reset-link', { email: u.email, send_email: data.email_enabled })), who: u.email, kind: 'reset' }))}>
                       {data.email_enabled ? 'Send reset link' : 'Get reset link'}
                     </button>
-                    {u.email !== me.email && (
+                    {!u.active && (
                       <button className="link-btn" disabled={busy}
-                        onClick={() => act(() => postApi('/admin/users/update', { email: u.email, active: !u.active }))}>
-                        {u.active ? 'Disable' : 'Enable'}
+                        onClick={() => act(() => postApi('/admin/users/update', { email: u.email, active: true }))}>
+                        Enable
                       </button>
                     )}
                   </td>
@@ -107,7 +108,8 @@ function Users({ me }) {
       <Note>
         Accounts are stored in {data?.store === 'google-sheet' ? 'the private users Google Sheet' : 'a local file (development only)'}.
         {' '}Email is {data?.email_enabled ? 'set up' : 'not set up, so copy reset links and send them yourself'}.
-        {' '}Disabling a user signs them out within 30 seconds.
+        {' '}Accounts are never deleted, and only each person can remove their own access (Account → Remove my account).
+        {' '}Rows deleted or changed by hand in the sheet are put back within a minute.
       </Note>
     </>
   )
@@ -168,13 +170,44 @@ export function AdminPage({ me }) {
   )
 }
 
-export function AccountPage({ me, onChanged }) {
+function RemoveMyAccount({ onSignOut }) {
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const submit = async (e) => {
+    e.preventDefault()
+    if (!window.confirm('Remove your account? You will be signed out and cannot sign in again until an admin enables it.')) return
+    setBusy(true); setError(null)
+    try {
+      await postApi('/auth/remove-me', { password })
+      onSignOut && onSignOut()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form onSubmit={submit} className="narrow-form">
+      <p className="muted">Only you can remove your account. It is disabled, not deleted, so an admin can enable it again.</p>
+      <label className="field"><span>Your password</span>
+        <input type="password" required value={password} autoComplete="current-password"
+          onChange={(e) => setPassword(e.target.value)} /></label>
+      {error && <div className="error small-gap">{error}</div>}
+      <button className="secondary" disabled={busy}>{busy ? 'Removing…' : 'Remove my account'}</button>
+    </form>
+  )
+}
+
+export function AccountPage({ me, onChanged, onSignOut }) {
   return (
     <div className="grid">
       <Card title="Your account">
         <p className="muted">{me.name ? `${me.name} · ` : ''}{me.email} · {me.role}</p>
         <h4>Change password</h4>
         <ChangePasswordForm onChanged={onChanged} />
+        <h4>Remove my account</h4>
+        <RemoveMyAccount onSignOut={onSignOut} />
       </Card>
     </div>
   )

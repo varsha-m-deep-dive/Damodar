@@ -158,12 +158,16 @@ def _user_to_row(u):
 
 
 class _Store:
-    """Common cache + lock. Subclasses implement _load() -> list[dict] and _save(user, is_new).
+    """Common cache + lock. Subclasses implement _read() -> {email: user} and
+    _write_all({email: user}).
 
     Every API request checks its token against this list, so reads never wait on the store
     once it has been loaded: a list older than TTL is served as is while a background thread
     re-reads it (stale-while-revalidate). Loads and saves never overlap (_io_lock), so a
-    background read cannot overwrite a change saved through this server."""
+    background read cannot overwrite a change saved through this server.
+
+    A save re-reads the store, changes the one user and writes the whole list back, so it
+    never depends on a row number remembered from an earlier read (rows may have moved)."""
     TTL = 30
 
     def __init__(self):
@@ -175,7 +179,7 @@ class _Store:
 
     def _reload(self):
         with self._io_lock:
-            users = {u["email"]: u for u in map(_row_to_user, self._load()) if u["email"]}
+            users = self._read()
             with self._lock:
                 self._users, self._at = users, time.time()
 
@@ -213,70 +217,139 @@ class _Store:
 
     def save(self, user):
         with self._io_lock:
-            is_new = user["email"] not in self.all()
-            self._save(user, is_new)
+            users = self._read()
+            users[user["email"]] = user
+            self._write_all(users)
             with self._lock:
-                self._users[user["email"]] = user
-            if is_new and self.TTL > 0:
-                self._reload()  # learn the new row number
+                self._users, self._at = users, time.time()
+
+
+def _ordered_rows(users):
+    """Sheet rows for the users, oldest account first."""
+    us = sorted(users.values(), key=lambda u: (u.get("created_at") or "", u["email"]))
+    return [_user_to_row(u) for u in us]
+
+
+def _pad(row):
+    return (list(row) + [""] * len(COLUMNS))[:len(COLUMNS)]
 
 
 class SheetStore(_Store):
+    """Accounts in the "users" tab, plus a hidden copy in "users_backup" that only this app
+    writes. Both tabs are protected so only the service account (and the spreadsheet owner)
+    can edit them.
+
+    Accounts are never deleted. When the sheet is read, the backup is the record: a user
+    deleted from the "users" tab, or whose role / status / password was changed there by
+    hand, is put back as the app last saved them. Rows added by hand to "users" are kept.
+    A user who is in memory but missing from both tabs (both wiped while the server runs)
+    is put back too."""
     name = "google-sheet"
+    TAB, BACKUP = "users", "users_backup"
 
-    def _ws(self):
-        sh = gsheets.open_sheet(config.USERS_SHEET_ID, "users")
-        try:
-            ws = sh.worksheet("users")
-        except Exception:
-            ws = sh.add_worksheet("users", rows=200, cols=len(COLUMNS))
-        if ws.row_values(1)[:len(COLUMNS)] != COLUMNS:
-            ws.update(values=[COLUMNS], range_name="A1")
-        return ws
+    def _spreadsheet(self):
+        sh = getattr(self, "_sh", None)
+        if sh is None:
+            sh = gsheets.open_sheet(config.USERS_SHEET_ID, "users")
+            self._setup(sh)
+            self._sh = sh
+        return sh
 
-    def _load(self):
-        ws = getattr(self, "_ws_cache", None)
+    def _setup(self, sh):
+        """Create the tabs if missing, hide the backup and protect both (once)."""
+        titles = {ws.title for ws in sh.worksheets()}
+        for t in (self.TAB, self.BACKUP):
+            if t not in titles:
+                sh.add_worksheet(t, rows=500, cols=len(COLUMNS))
+        meta = sh.fetch_sheet_metadata(
+            params={"fields": "sheets(properties(sheetId,title,hidden),protectedRanges(protectedRangeId,range))"})
+        sa = gsheets.service_account_email()
+        reqs = []
+        for s in meta.get("sheets", []):
+            p = s["properties"]
+            if p["title"] not in (self.TAB, self.BACKUP):
+                continue
+            if p["title"] == self.BACKUP and not p.get("hidden"):
+                reqs.append({"updateSheetProperties": {"properties": {"sheetId": p["sheetId"], "hidden": True},
+                                                       "fields": "hidden"}})
+            whole_tab = any(set(r.get("range", {})) <= {"sheetId"} for r in s.get("protectedRanges", []))
+            if sa and not whole_tab:
+                reqs.append({"addProtectedRange": {"protectedRange": {
+                    "range": {"sheetId": p["sheetId"]},
+                    "description": "Dashboard accounts: change them on the dashboard's Users page.",
+                    "editors": {"users": [sa]}}}})
+        if reqs:
+            try:
+                sh.batch_update({"requests": reqs})
+            except Exception as e:  # the store still works unprotected
+                print(f"WARNING: could not hide/protect the users tabs: {e}")
+
+    def _get_values(self):
+        def get():
+            res = self._spreadsheet().values_batch_get([f"'{self.TAB}'", f"'{self.BACKUP}'"])
+            return [vr.get("values", []) for vr in res.get("valueRanges", [])]
         try:
-            values = ws.get_all_values() if ws else None
-        except Exception:  # handle went stale: open the sheet again
-            values = None
-        if values is None:
-            ws = self._ws()  # opens the sheet and checks the header row (3 API calls)
-            values = ws.get_all_values()
-        self._ws_cache = ws
-        rows = values[1:]
-        self._row_index = {}
-        out = []
-        for i, row in enumerate(rows, start=2):
-            r = dict(zip(COLUMNS, row + [""] * (len(COLUMNS) - len(row))))
-            e = norm_email(r["email"])
-            if e:
-                self._row_index[e] = i
-                out.append(r)
+            return get()
+        except Exception:  # handle went stale (or a tab was deleted): open the sheet again
+            self._sh = None
+            return get()
+
+    @staticmethod
+    def _users_in(values):
+        out = {}
+        for row in values[1:]:
+            u = _row_to_user(dict(zip(COLUMNS, _pad(row))))
+            if u["email"]:
+                out[u["email"]] = u
         return out
 
-    def _save(self, user, is_new):
-        ws = getattr(self, "_ws_cache", None) or self._ws()
-        if is_new:
-            ws.append_row(_user_to_row(user), value_input_option="RAW")  # save() re-reads for the row number
-        else:
-            i = self._row_index[user["email"]]
-            ws.update(values=[_user_to_row(user)], range_name=f"A{i}", raw=True)
+    def _read(self):
+        main_v, backup_v = self._get_values()
+        main, backup = self._users_in(main_v), self._users_in(backup_v)
+        with self._lock:
+            mem = dict(self._users or {})
+        users = {**mem, **backup}               # the backup is the record; memory fills gaps
+        for e, u in main.items():
+            if e not in users:
+                users[e] = u                   # added by hand to the sheet
+            elif u.get("name") and u["name"] != users[e].get("name"):
+                users[e] = dict(users[e], name=u["name"])  # a name can be corrected in the sheet
+        want = [COLUMNS] + _ordered_rows(users)
+        if [_pad(r) for r in main_v] != want or [_pad(r) for r in backup_v] != want:
+            lost = sorted(set(users) - set(main))
+            if lost:
+                print(f"users sheet: restoring {', '.join(lost)}")
+            try:
+                self._write_all(users, sizes=(len(main_v), len(backup_v)))
+            except Exception as e:
+                print(f"WARNING: could not repair the users sheet: {e}")
+        return users
+
+    def _write_all(self, users, sizes=None):
+        rows = [COLUMNS] + _ordered_rows(users)
+        sh = self._spreadsheet()
+        sh.values_batch_update(body={"valueInputOption": "RAW", "data": [
+            {"range": f"'{t}'!A1", "values": rows} for t in (self.TAB, self.BACKUP)]})
+        # clear rows below the list (left over, or added by hand between our read and write)
+        tails = [f"'{t}'!A{len(rows) + 1}:Z" for t, n in zip((self.TAB, self.BACKUP), sizes or (None, None))
+                 if n is None or n > len(rows)]
+        if tails:
+            sh.values_batch_clear(body={"ranges": tails})
 
 
 class FileStore(_Store):
     name = "local-file"
     TTL = 0
 
-    def _load(self):
+    def _read(self):
         if not LOCAL_FILE.exists():
-            return []
-        return json.loads(LOCAL_FILE.read_text(encoding="utf-8"))
+            return {}
+        rows = json.loads(LOCAL_FILE.read_text(encoding="utf-8"))
+        return {u["email"]: u for u in map(_row_to_user, rows) if u["email"]}
 
-    def _save(self, user, is_new):
-        users = self.all()
-        users[user["email"]] = user
-        rows = [dict(zip(COLUMNS, _user_to_row(u))) for u in users.values()]
+    def _write_all(self, users):
+        rows = [dict(zip(COLUMNS, r)) for r in _ordered_rows(users)]
+        LOCAL_FILE.parent.mkdir(parents=True, exist_ok=True)
         LOCAL_FILE.write_text(json.dumps(rows, indent=1), encoding="utf-8")
 
 
@@ -431,10 +504,13 @@ def create_user(email, name, role, password=None, send_invite=True, base_url=Non
 
 
 def update_user(email, actor_email, name=None, role=None, active=None):
+    """Admins can rename anyone, make a viewer an admin and re-enable a disabled account.
+    Taking access away (disabling, or admin -> viewer) is left to the person themselves:
+    see remove_self."""
     u = store().get(email)
     if not u:
         raise AuthError("No such user.", 404)
-    u = dict(u)
+    old, u = u, dict(u)
     if name is not None:
         u["name"] = name
     if role is not None:
@@ -443,10 +519,31 @@ def update_user(email, actor_email, name=None, role=None, active=None):
         u["role"] = role
     if active is not None:
         u["active"] = bool(active)
-    if norm_email(email) == norm_email(actor_email) and (u["role"] != "admin" or not u["active"]):
-        raise AuthError("You cannot remove your own admin access.")
+    if (old["role"] == "admin" and u["role"] != "admin") or (old["active"] and not u["active"]):
+        if norm_email(email) == norm_email(actor_email):
+            raise AuthError("To remove your own access, use “Remove my account” on the Account page.", 403)
+        raise AuthError(f"Only {old['email']} can remove their own access.", 403)
     store().save(u)
     return {"user": public(u)}
+
+
+def _active_admins():
+    return [u for u in store().all().values() if u["role"] == "admin" and u["active"]]
+
+
+def remove_self(email, password):
+    """The signed-in user disables their own account (the row stays in the sheet, so an
+    admin can enable it again). The password is asked again so a borrowed screen cannot do it."""
+    u = store().get(email)
+    if not u or not u["active"]:
+        raise AuthError("No such user.", 404)
+    if not verify_password(password or "", u.get("password_hash") or ""):
+        raise AuthError("Password is wrong.", 401)
+    if u["role"] == "admin" and len(_active_admins()) <= 1:
+        raise AuthError("You are the only admin. Make someone else an admin first, so the dashboard keeps one.")
+    u = dict(u, active=False)
+    store().save(u)
+    return {"ok": True, "user": public(u)}
 
 
 def admin_reset_link(email, send_email=False, base_url=None):

@@ -121,6 +121,12 @@ async def change_password(request: Request):
     return await _run(auth.change_password, request.state.user["email"], b.get("current"), b.get("password"))
 
 
+@app.post("/api/auth/remove-me")
+async def remove_me(request: Request):
+    b = await _body(request)
+    return await _run(auth.remove_self, request.state.user["email"], b.get("password"))
+
+
 # ------------------------------------------------------------------ admin: users
 @app.get("/api/admin/users")
 async def users(request: Request):

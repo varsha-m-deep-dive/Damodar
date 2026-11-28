@@ -158,7 +158,9 @@ npm run dev                       # opens http://localhost:5173, /api is proxied
 ## 5. Sign-in, password reset, users
 
 - Everyone signs in with email + password. Sessions last `SESSION_HOURS` (12 h); after that the dashboard asks again.
-- **Roles:** *viewer* sees all KPI pages; *admin* also gets **Users & Sheets** (add/disable users, reset links, Google Sheets export) and **Full reload**.
+- **Roles:** *viewer* sees all KPI pages; *admin* also gets **Users & Sheets** (add users, make admins, re-enable accounts, reset links, Google Sheets export) and **Full reload**.
+- **Who can remove whom:** nobody can disable another person or take away their admin rights. Each person removes their own access under **Account → Remove my account** (password asked again). The account is disabled, not deleted, so an admin can enable it again. The last admin cannot remove themselves.
+- **Accounts are kept:** the app keeps a hidden copy of the list in a `users_backup` tab and protects both tabs so only the service account (and the spreadsheet owner) can edit them. If a row is deleted, or someone's role, status or password is changed by hand in the sheet, the app puts it back within about a minute. Names can still be corrected in the sheet, and rows added by hand are kept.
 - **First admin:** set `ADMIN_EMAIL` + `ADMIN_PASSWORD` on the server. It is created at start-up only if no admin exists, so you can remove `ADMIN_PASSWORD` after the first sign-in.
 - **Adding a user:** Users & Sheets → Add user. They are emailed a link (valid 7 days) to choose a password. If email is not set up, the page shows the link to copy and send on WhatsApp etc.
 - **Forgot password:** "Forgot password?" on the sign-in page emails a link valid for 60 minutes (`RESET_TOKEN_MINUTES`). Links work once. The page answers the same whether or not the email exists, so it cannot be used to find accounts. Admins can also create a reset link for anyone.
