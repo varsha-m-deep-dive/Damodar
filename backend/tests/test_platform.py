@@ -15,6 +15,7 @@ def test_token_tied_to_password(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "LOCAL_FILE", tmp_path / "users.json")
     monkeypatch.setattr(auth, "_store", None)
     monkeypatch.setattr(config, "ADMIN_EMAIL", None)
+    monkeypatch.setattr(config, "PG", {**config.PG, "host": None})
     auth.create_user("a@b.co", "A", "admin", password="password1")
     tok = auth.login("a@b.co", "password1")["token"]
     assert auth.user_from_token(tok)["email"] == "a@b.co"
@@ -29,6 +30,7 @@ def test_reset_link_single_use(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "LOCAL_FILE", tmp_path / "users.json")
     monkeypatch.setattr(auth, "_store", None)
     monkeypatch.setattr(config, "ADMIN_EMAIL", None)
+    monkeypatch.setattr(config, "PG", {**config.PG, "host": None})
     link = auth.create_user("v@b.co", "V", "viewer", send_invite=False)["link"]
     token = link.split("token=")[1]
     auth.reset_password("v@b.co", token, "newpassword")
@@ -66,6 +68,7 @@ def _local_users(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "LOCAL_FILE", tmp_path / "users.json")
     monkeypatch.setattr(auth, "_store", None)
     monkeypatch.setattr(config, "ADMIN_EMAIL", None)
+    monkeypatch.setattr(config, "PG", {**config.PG, "host": None})
 
 
 def test_only_the_user_removes_themselves(tmp_path, monkeypatch):
@@ -92,45 +95,40 @@ def test_only_the_user_removes_themselves(tmp_path, monkeypatch):
         auth.remove_self("a@b.co", "password1")                     # the last admin stays
 
 
-class _FakeSpreadsheet:
-    """Just enough of gspread's Spreadsheet for SheetStore."""
-    def __init__(self):
-        self.tabs = {}
+def test_database_store_keeps_accounts(monkeypatch):
+    """DbStore against a stand-in for db.execute that keeps rows in a dict."""
+    import re as _re
+    table, statements = {}, []
 
-    def worksheets(self):
-        return [type("W", (), {"title": t})() for t in self.tabs]
+    def fake_execute(sql, params=None):
+        statements.append(sql)
+        s = " ".join(sql.split()).lower()
+        if s.startswith("select"):
+            return [dict(r) for r in table.values()]
+        if s.startswith("insert"):
+            assert "on conflict (email) do update" in s
+            table[params["email"]] = dict(params)
+        return []
 
-    def add_worksheet(self, title, rows, cols):
-        self.tabs[title] = []
-
-    def fetch_sheet_metadata(self, params=None):
-        return {"sheets": []}
-
-    def values_batch_get(self, ranges):
-        return {"valueRanges": [{"values": [list(r) for r in self.tabs[r.strip("'")]]} for r in ranges]}
-
-    def values_batch_update(self, body):
-        for d in body["data"]:
-            self.tabs[d["range"].split("!")[0].strip("'")] = [list(r) for r in d["values"]]
-
-    def values_batch_clear(self, body):
-        pass
-
-
-def test_sheet_rows_removed_by_hand_come_back(monkeypatch):
-    fake = _FakeSpreadsheet()
-    monkeypatch.setattr(auth.gsheets, "open_sheet", lambda *a: fake)
-    s = auth.SheetStore()
-    u = auth._new_user("a@b.co", "A", "admin")
-    s.save(u)
-    s.save(auth._new_user("v@b.co", "V", "viewer"))
-    fake.tabs["users"] = fake.tabs["users"][:1]                      # someone deletes every row
-    fake.tabs["users"].append(auth._user_to_row(dict(u, role="viewer", active=False)))  # and tampers with one
-    s._reload()
-    assert set(s.all()) == {"a@b.co", "v@b.co"}
-    assert s.get("a@b.co")["role"] == "admin" and s.get("a@b.co")["active"]
-    assert fake.tabs["users"] == fake.tabs["users_backup"]           # the visible tab is repaired
-    assert len(fake.tabs["users"]) == 3
-    s2 = auth.SheetStore()                                           # a restart reads the backup
-    fake.tabs["users"] = [auth.COLUMNS]
-    assert set(s2.all()) == {"a@b.co", "v@b.co"}
+    monkeypatch.setattr(auth.db, "execute", fake_execute)
+    monkeypatch.setattr(config, "AUTH_SCHEMA", "dashboard")
+    monkeypatch.setattr(config, "PG", {**config.PG, "host": "db.example"})
+    monkeypatch.setattr(config, "DEMO_EXCEL", None)
+    monkeypatch.setattr(config, "ADMIN_EMAIL", "boss@b.co")
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "password1")
+    monkeypatch.setattr(auth, "_store", None)
+    assert auth.store().name == "database"
+    ddl = " ".join(statements[0].split()).lower()
+    assert "create table if not exists dashboard.users" in ddl
+    assert "before delete on dashboard.users" in ddl and "before truncate on dashboard.users" in ddl
+    assert table["boss@b.co"]["role"] == "admin" and table["boss@b.co"]["active"] is True
+    auth.create_user("v@b.co", "V", "viewer", password="password2")
+    auth.login("v@b.co", "password2")
+    assert table["v@b.co"]["last_login"]                      # sign-in is recorded, nobody is lost
+    assert set(table) == {"boss@b.co", "v@b.co"}
+    monkeypatch.setattr(auth, "_store", None)                   # a restart reads the table again
+    assert set(auth.store().all()) == {"boss@b.co", "v@b.co"}
+    assert not any(_re.match(r"\s*delete", s, _re.I) for s in statements)
+    with pytest.raises(RuntimeError):
+        monkeypatch.setattr(config, "AUTH_SCHEMA", "bad; drop")
+        auth.DbStore()

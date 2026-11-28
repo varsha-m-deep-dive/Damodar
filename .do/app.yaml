@@ -33,7 +33,6 @@ services:
       - {key: ALLOWED_ORIGINS, value: https://YOUR-PROJECT.vercel.app}
       # Google Sheets
       - {key: GOOGLE_SERVICE_ACCOUNT_JSON, type: SECRET, value: SET_IN_CONSOLE}
-      - {key: USERS_SHEET_ID, value: SET_IN_CONSOLE}
       - {key: KPI_SHEET_ID, value: SET_IN_CONSOLE}
       - {key: SHEETS_EXPORT_INTERVAL_MINUTES, value: "60"}
       # email

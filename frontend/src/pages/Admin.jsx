@@ -106,11 +106,9 @@ function Users({ me }) {
         </div>
       )}
       <Note>
-        Accounts are stored in {data?.store === 'google-sheet' ? 'the private users Google Sheet' : 'a local file (development only)'}.
+        Accounts are stored in {data?.store === 'database' ? "the dashboard's own users table in the database (not in Google Sheets)" : 'a local file (development only)'}.
         {' '}Email is {data?.email_enabled ? 'set up' : 'not set up, so copy reset links and send them yourself'}.
-        {' '}Accounts are never deleted, and only each person can remove their own access (Account → Remove my account).
-        {' '}Rows deleted or changed by hand in the sheet are put back within a minute.
-      </Note>
+        {' '}Accounts are never deleted, and only each person can remove their own access (Account → Remove my account).      </Note>
     </>
   )
 }

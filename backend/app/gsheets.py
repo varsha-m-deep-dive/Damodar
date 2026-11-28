@@ -1,5 +1,4 @@
-"""Google Sheets access through a service account (gspread). Used for the login accounts
-(USERS_SHEET_ID) and the KPI export (KPI_SHEET_ID)."""
+"""Google Sheets access through a service account (gspread). Used for the KPI export (KPI_SHEET_ID)."""
 import json
 import threading
 

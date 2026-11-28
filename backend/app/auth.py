@@ -1,7 +1,8 @@
 """Login accounts, sessions and password reset.
 
-Accounts live in a private Google Sheet (USERS_SHEET_ID, tab "users"). Without it (local
-development) they live in backend/data/users.local.json. Passwords are stored only as scrypt
+Accounts live in the dashboard's own database table (AUTH_SCHEMA.users, default
+dashboard.users; see DbStore). Without a database (the offline Excel demo) they live in
+backend/data/users.local.json. Accounts are never deleted. Passwords are stored only as scrypt
 hashes. A login returns a signed token (HMAC-SHA256 with AUTH_SECRET) that the dashboard sends
 as `Authorization: Bearer <token>`. Tokens carry a fingerprint of the password hash, so
 changing or resetting a password signs out every other session of that user."""
@@ -16,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, emailer, gsheets
+from . import config, db, emailer
 
 COLUMNS = ["email", "name", "role", "password_hash", "active", "created_at", "last_login",
            "reset_hash", "reset_expires"]
@@ -230,111 +231,77 @@ def _ordered_rows(users):
     return [_user_to_row(u) for u in us]
 
 
-def _pad(row):
-    return (list(row) + [""] * len(COLUMNS))[:len(COLUMNS)]
+class DbStore(_Store):
+    """Accounts in the dashboard's own table, <AUTH_SCHEMA>.users (default dashboard.users), in
+    the same Postgres database as the Tally views but in a separate schema, so the Tally data
+    stays untouched. The table is created on first use. Accounts are never deleted: the
+    database itself refuses DELETE and TRUNCATE on the table, so removing someone always means
+    setting active = false, and the row (with its last sign-in) is kept for good."""
+    name = "database"
 
+    def __init__(self):
+        super().__init__()
+        s = config.AUTH_SCHEMA
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", s or ""):
+            raise RuntimeError(f"AUTH_SCHEMA must be a plain lower-case name, not {s!r}.")
+        self.table = f"{s}.users"
+        self._ready = False
 
-class SheetStore(_Store):
-    """Accounts in the "users" tab, plus a hidden copy in "users_backup" that only this app
-    writes. Both tabs are protected so only the service account (and the spreadsheet owner)
-    can edit them.
-
-    Accounts are never deleted. When the sheet is read, the backup is the record: a user
-    deleted from the "users" tab, or whose role / status / password was changed there by
-    hand, is put back as the app last saved them. Rows added by hand to "users" are kept.
-    A user who is in memory but missing from both tabs (both wiped while the server runs)
-    is put back too."""
-    name = "google-sheet"
-    TAB, BACKUP = "users", "users_backup"
-
-    def _spreadsheet(self):
-        sh = getattr(self, "_sh", None)
-        if sh is None:
-            sh = gsheets.open_sheet(config.USERS_SHEET_ID, "users")
-            self._setup(sh)
-            self._sh = sh
-        return sh
-
-    def _setup(self, sh):
-        """Create the tabs if missing, hide the backup and protect both (once)."""
-        titles = {ws.title for ws in sh.worksheets()}
-        for t in (self.TAB, self.BACKUP):
-            if t not in titles:
-                sh.add_worksheet(t, rows=500, cols=len(COLUMNS))
-        meta = sh.fetch_sheet_metadata(
-            params={"fields": "sheets(properties(sheetId,title,hidden),protectedRanges(protectedRangeId,range))"})
-        sa = gsheets.service_account_email()
-        reqs = []
-        for s in meta.get("sheets", []):
-            p = s["properties"]
-            if p["title"] not in (self.TAB, self.BACKUP):
-                continue
-            if p["title"] == self.BACKUP and not p.get("hidden"):
-                reqs.append({"updateSheetProperties": {"properties": {"sheetId": p["sheetId"], "hidden": True},
-                                                       "fields": "hidden"}})
-            whole_tab = any(set(r.get("range", {})) <= {"sheetId"} for r in s.get("protectedRanges", []))
-            if sa and not whole_tab:
-                reqs.append({"addProtectedRange": {"protectedRange": {
-                    "range": {"sheetId": p["sheetId"]},
-                    "description": "Dashboard accounts: change them on the dashboard's Users page.",
-                    "editors": {"users": [sa]}}}})
-        if reqs:
-            try:
-                sh.batch_update({"requests": reqs})
-            except Exception as e:  # the store still works unprotected
-                print(f"WARNING: could not hide/protect the users tabs: {e}")
-
-    def _get_values(self):
-        def get():
-            res = self._spreadsheet().values_batch_get([f"'{self.TAB}'", f"'{self.BACKUP}'"])
-            return [vr.get("values", []) for vr in res.get("valueRanges", [])]
-        try:
-            return get()
-        except Exception:  # handle went stale (or a tab was deleted): open the sheet again
-            self._sh = None
-            return get()
-
-    @staticmethod
-    def _users_in(values):
-        out = {}
-        for row in values[1:]:
-            u = _row_to_user(dict(zip(COLUMNS, _pad(row))))
-            if u["email"]:
-                out[u["email"]] = u
-        return out
+    def _ensure_table(self):
+        if self._ready:
+            return
+        s = config.AUTH_SCHEMA
+        db.execute(f"""
+            create schema if not exists {s};
+            create table if not exists {s}.users (
+                email         text primary key check (email <> '' and email = lower(email)),
+                name          text not null default '',
+                role          text not null default 'viewer' check (role in ('admin', 'viewer')),
+                password_hash text not null default '',
+                active        boolean not null default true,
+                created_at    text not null default '',
+                last_login    text not null default '',
+                reset_hash    text not null default '',
+                reset_expires text not null default '',
+                updated_at    timestamptz not null default now()
+            );
+            create or replace function {s}.users_never_deleted() returns trigger language plpgsql as $f$
+            begin
+                raise exception 'Dashboard accounts are never deleted: set active = false instead';
+            end $f$;
+            create or replace trigger users_never_deleted before delete on {s}.users
+                for each row execute function {s}.users_never_deleted();
+            create or replace trigger users_never_truncated before truncate on {s}.users
+                for each statement execute function {s}.users_never_deleted();
+        """)
+        self._ready = True
 
     def _read(self):
-        main_v, backup_v = self._get_values()
-        main, backup = self._users_in(main_v), self._users_in(backup_v)
-        with self._lock:
-            mem = dict(self._users or {})
-        users = {**mem, **backup}               # the backup is the record; memory fills gaps
-        for e, u in main.items():
-            if e not in users:
-                users[e] = u                   # added by hand to the sheet
-            elif u.get("name") and u["name"] != users[e].get("name"):
-                users[e] = dict(users[e], name=u["name"])  # a name can be corrected in the sheet
-        want = [COLUMNS] + _ordered_rows(users)
-        if [_pad(r) for r in main_v] != want or [_pad(r) for r in backup_v] != want:
-            lost = sorted(set(users) - set(main))
-            if lost:
-                print(f"users sheet: restoring {', '.join(lost)}")
-            try:
-                self._write_all(users, sizes=(len(main_v), len(backup_v)))
-            except Exception as e:
-                print(f"WARNING: could not repair the users sheet: {e}")
+        self._ensure_table()
+        rows = db.execute(f"select {', '.join(COLUMNS)} from {self.table}")
+        users = {}
+        for r in rows:
+            u = {c: "" if r.get(c) is None else str(r[c]) for c in COLUMNS}
+            u["email"] = norm_email(u["email"])
+            u["role"] = u["role"] if u["role"] in ROLES else "viewer"
+            u["active"] = bool(r.get("active"))
+            users[u["email"]] = u
         return users
 
-    def _write_all(self, users, sizes=None):
-        rows = [COLUMNS] + _ordered_rows(users)
-        sh = self._spreadsheet()
-        sh.values_batch_update(body={"valueInputOption": "RAW", "data": [
-            {"range": f"'{t}'!A1", "values": rows} for t in (self.TAB, self.BACKUP)]})
-        # clear rows below the list (left over, or added by hand between our read and write)
-        tails = [f"'{t}'!A{len(rows) + 1}:Z" for t, n in zip((self.TAB, self.BACKUP), sizes or (None, None))
-                 if n is None or n > len(rows)]
-        if tails:
-            sh.values_batch_clear(body={"ranges": tails})
+    def save(self, user):
+        with self._io_lock:
+            self._ensure_table()
+            row = {c: user.get(c) or "" for c in COLUMNS}
+            row["active"] = bool(user.get("active"))
+            cols = ", ".join(COLUMNS)
+            vals = ", ".join(f"%({c})s" for c in COLUMNS)
+            sets = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS if c != "email")
+            db.execute(f"insert into {self.table} ({cols}) values ({vals}) "
+                       f"on conflict (email) do update set {sets}, updated_at = now()", row)
+            with self._lock:
+                users = dict(self._users or {})
+                users[user["email"]] = user
+                self._users = users
 
 
 class FileStore(_Store):
@@ -361,8 +328,9 @@ def store() -> _Store:
     global _store
     with _store_lock:
         if _store is None:
-            _store = SheetStore() if config.USERS_SHEET_ID else FileStore()
-            _bootstrap(_store)
+            s = DbStore() if config.PG.get("host") and not config.DEMO_EXCEL else FileStore()
+            _bootstrap(s)  # if the database is unreachable this raises and the next call tries again
+            _store = s
         return _store
 
 

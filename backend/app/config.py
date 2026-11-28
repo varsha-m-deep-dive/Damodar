@@ -31,6 +31,9 @@ PG = {
     "channel_binding": _env("PGCHANNELBINDING", "prefer"),
 }
 PG_SCHEMA = _env("PGSCHEMA", "public")          # schema that holds the views
+# Schema for the dashboard's own table of login accounts (<schema>.users), created on first use.
+# Kept apart from the Tally views, which are only read.
+AUTH_SCHEMA = (_env("AUTH_SCHEMA", "dashboard") or "dashboard").strip().lower()
 CACHE_TTL_SECONDS = _env("CACHE_TTL_SECONDS", 900, int)
 DB_MAX_CONCURRENT = _env("DB_MAX_CONCURRENT", 4, int)   # queries running at once (a refresh reads tables in parallel)
 DB_RETRIES = _env("DB_RETRIES", 2, int)                 # retries after a dropped connection
@@ -65,7 +68,6 @@ ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in (_env("ALLOWED_ORIGINS", "*") 
 # (GOOGLE_SERVICE_ACCOUNT_FILE). Share each spreadsheet with the service account's email.
 GOOGLE_SERVICE_ACCOUNT_JSON = _env("GOOGLE_SERVICE_ACCOUNT_JSON")
 GOOGLE_SERVICE_ACCOUNT_FILE = _env("GOOGLE_SERVICE_ACCOUNT_FILE")
-USERS_SHEET_ID = _env("USERS_SHEET_ID")           # private spreadsheet holding login accounts
 KPI_SHEET_ID = _env("KPI_SHEET_ID")               # spreadsheet that receives the KPI export
 SHEETS_EXPORT_INTERVAL_MINUTES = _env("SHEETS_EXPORT_INTERVAL_MINUTES", 0, int)  # 0 = only on demand
 

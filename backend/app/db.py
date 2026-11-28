@@ -157,6 +157,36 @@ def query_df(sql: str, params=None) -> pd.DataFrame:
                 time.sleep(wait)
 
 
+def execute(sql: str, params=None):
+    """Run a statement on the dashboard's own tables (login accounts) and commit. Returns the
+    rows as dicts when the statement returns any. The Tally views are only ever read.
+    Dropped connections are retried; callers use statements that are safe to repeat."""
+    import psycopg
+    from psycopg.rows import dict_row
+    attempts = max(1, config.DB_RETRIES + 1)
+    with _db_slots:
+        for i in range(attempts):
+            conn, reused = _get_conn()
+            try:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(sql, params)
+                    rows = cur.fetchall() if cur.description else []
+                conn.commit()
+            except psycopg.OperationalError as e:
+                _close(conn)
+                if i == attempts - 1:
+                    raise
+                if not reused:
+                    print(f"database connection failed ({e}); retrying")
+                    time.sleep(2 * (i + 1))
+                continue
+            except Exception:
+                _close(conn)
+                raise
+            _put_conn(conn)
+            return rows
+
+
 _key_load_locks = {}
 _ctx = threading.local()   # .fresh_after: set while a refresh pass runs in this thread
 warm_status = {"running": False, "last_done": None, "seconds": None, "error": None, "cycles": 0,
