@@ -189,7 +189,8 @@ async def _startup():
             print(f"WARNING: user store not ready: {e}")
     sheets_export.start_scheduler()
     from . import db, loaders
-    from .api import precompute
+    from .api import precompute, restore_results
+    await run_in_threadpool(restore_results)  # pages open at once with the last saved figures
     db.start_warmer(loaders.ALL, before=loaders.prefetch_raw, after=precompute)
 
 

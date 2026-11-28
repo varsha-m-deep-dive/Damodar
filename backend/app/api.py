@@ -5,7 +5,7 @@ import threading
 import time
 from datetime import date
 
-from . import config, db, loaders
+from . import config, db, loaders, persist
 from .kpi import cash, control, customers, forecast, margin, payables, production, receivables, sales
 from .util import clean
 
@@ -34,7 +34,7 @@ def meta(q):
     return {"current_company": loaders.current_company(), "as_of": loaders.data_as_of(),
             "today": date.today(), "demo_mode": bool(config.DEMO_EXCEL),
             "companies": c, "families": config.FORECAST_FAMILIES, "refresh": db.refresh_log,
-            "loading": db.warm_status,
+            "loading": db.warm_status, "restored": restored,
             "settings": {"kg_per_litre": config.KG_PER_LITRE, "route_field": config.DIM_ROUTE,
                          "city_field": config.DIM_CITY, "agent_field": config.DIM_AGENT, "zone_field": config.DIM_ZONE,
                          "history_years": config.HISTORY_YEARS, "company_filter": config.COMPANY_INCLUDE_REGEX}}
@@ -162,6 +162,11 @@ ALTERNATIVES = [("/api/sales/dimension", {"dim": d}) for d in ("city", "agent", 
 DEFAULT_REQUESTS = PAGE_DEFAULTS + ALTERNATIVES
 _PRIORITY = {"/api/sales/overview": 0, "/api/sales/realisation": 1, "/api/sales/mix": 2}  # first page first
 
+# Results saved by an earlier run (persist.py) are loaded at start-up with version RESTORED:
+# they answer pages at once and are replaced by fresh ones after the first data load.
+RESTORED = -1
+restored = {"count": 0, "saved_at": None, "seconds": None}
+_dirty = False          # results changed since they were last saved
 _results = {}           # key -> {"version", "day", "status", "body" (JSON bytes), "used"}
 _results_lock = threading.Lock()
 _key_locks = {}
@@ -179,8 +184,10 @@ def _stamp():
 
 
 def _store(key, status, body, stamp):
+    global _dirty
     payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False, default=str).encode()
     with _results_lock:
+        _dirty = True
         old = _results.get(key)
         _results[key] = {"version": stamp[0], "day": stamp[1], "status": status, "body": payload,
                          "used": old["used"] if old else time.time()}
@@ -248,7 +255,10 @@ def respond(path, query):
             e["used"] = time.time()
     if e:
         if (e["version"], e["day"]) != _stamp():
-            _enqueue(key)  # newer data: recompute in the background, answer now
+            # newer data: recompute in the background, answer now. A result restored from the
+            # last run waits for the first data load (precompute then replaces it).
+            if not (e["version"] == RESTORED and db.warm_status["cycles"] == 0):
+                _enqueue(key)
         return e["status"], e["body"]
     return _compute_and_store(path, q)
 
@@ -290,6 +300,65 @@ def precompute():
         _enqueue(key)
         queued += 1
     print(f"precomputed {n} page views in {time.time() - t0:.1f}s; {queued} more queued")
+    _save_when_idle()
+
+
+def restore_results():
+    """Load the results saved by the previous run, so pages open at once after a restart."""
+    if not persist.enabled():
+        return
+    t = time.time()
+    try:
+        items = persist.load_results()
+    except Exception as e:
+        print(f"saved page figures not loaded: {type(e).__name__}: {e}")
+        return
+    day, now = date.today().isoformat(), time.time()
+    with _results_lock:
+        for k, status, body, _ in items:
+            key = persist.parse_result_key(k)
+            if key not in _results:
+                _results[key] = {"version": RESTORED, "day": day, "status": status, "body": body, "used": now}
+    if items:
+        restored.update(count=len(items), saved_at=max(s for *_, s in items).isoformat(timespec="seconds"),
+                        seconds=round(time.time() - t, 1))
+    print(f"restored {len(items)} saved page views in {time.time() - t:.1f}s")
+
+
+_save_lock = threading.Lock()
+
+
+def _save_when_idle():
+    """Save the current results (persist.py) once the background worker has finished."""
+    if not persist.enabled() or not _save_lock.acquire(blocking=False):
+        return
+
+    def run():
+        global _dirty
+        try:
+            for _ in range(300):  # up to 10 minutes
+                with _queue_cv:
+                    if not _pending:
+                        break
+                time.sleep(2)
+            version = db.data_version
+            with _results_lock:
+                if not _dirty:
+                    return
+                items = [(persist.result_key(*k), e["status"], e["body"]) for k, e in _results.items()
+                         if e["version"] == version and e["status"] == 200]
+                _dirty = False
+            if items:
+                t = time.time()
+                persist.save_results(items)
+                print(f"saved {len(items)} page views in {time.time() - t:.1f}s")
+        except Exception as e:
+            _dirty = True
+            print(f"could not save page figures: {type(e).__name__}: {e}")
+        finally:
+            _save_lock.release()
+
+    threading.Thread(target=run, name="save-results", daemon=True).start()
 
 
 def refresh_data(full=False):

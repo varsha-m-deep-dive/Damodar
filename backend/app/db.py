@@ -329,8 +329,9 @@ def refresh(loaders_list, fresh_after, full=False, before=None, after=None, mode
 # swaps them in. The overlap re-reads recent days so edits, cancellations and deletions of
 # recent vouchers are picked up. Edits to older vouchers are picked up by "Full reload" (and,
 # only if DELTA_FULL_RELOAD_HOURS > 0, automatically that often).
-# Each table is also saved to disk (RAW_CACHE_DIR) after it is read, so a restart continues
-# from the saved data with a delta read instead of reading all history again.
+# Each table is also saved (to the database, see persist.py, or to RAW_CACHE_DIR on disk), so a
+# restart or deploy continues from the saved data with a delta read instead of reading all
+# history again.
 _raw = {}
 _full_requested_at = 0.0   # set by "Full reload": tables last fully read before this are re-read
 _save_locks = {}
@@ -351,10 +352,20 @@ def _saved_path(key):
     return config.RAW_CACHE_DIR / f"{key}.pkl" if config.RAW_CACHE_DIR else None
 
 
-def _load_saved(key):
-    """The table as saved by an earlier run of the server, or None."""
+def _load_saved(key, sql):
+    """The table as saved by an earlier run of the server (disk if RAW_CACHE_DIR is set, else
+    the database snapshot, see persist.py), or None."""
     path = _saved_path(key)
-    if not path or not path.exists():
+    if path is None:
+        from . import persist
+        if not persist.enabled():
+            return None
+        try:
+            return persist.load_raw(key, sql)
+        except Exception as e:
+            print(f"{key}: snapshot not usable ({type(e).__name__}: {e}); reading in full")
+            return None
+    if not path.exists():
         return None
     import pickle
     try:
@@ -369,11 +380,30 @@ def _load_saved(key):
         return None
 
 
-def _save_in_background(key, entry):
-    """Write the table to disk without holding up the refresh (frames are never modified
-    in place, so the snapshot stays valid while it is written)."""
+_snapshot_lock = threading.Lock()  # one snapshot upload at a time (memory, bandwidth)
+
+
+def _save_in_background(key, entry, full):
+    """Keep a copy of the table without holding up the refresh (frames are never modified in
+    place, so the copy stays valid while it is written). To disk when RAW_CACHE_DIR is set,
+    else to the database: after every full read, and otherwise every RAW_SNAPSHOT_HOURS."""
     path = _saved_path(key)
-    if not path:
+    if path is None:
+        from . import persist
+        due = full or time.time() - entry.get("saved_at", 0) > config.RAW_SNAPSHOT_HOURS * 3600
+        if not persist.enabled() or not due:
+            return
+        entry["saved_at"] = time.time()  # do not queue it again while this upload runs
+
+        def upload():
+            with _snapshot_lock:
+                try:
+                    persist.save_raw(key, entry)
+                except Exception as e:
+                    entry["saved_at"] = 0  # try again after the next refresh
+                    print(f"could not save {key} snapshot: {type(e).__name__}: {e}")
+
+        threading.Thread(target=upload, name=f"snapshot-{key}", daemon=True).start()
         return
 
     def run():
@@ -402,7 +432,7 @@ def delta_query(key: str, sql: str, params: dict, date_col: str) -> pd.DataFrame
         with _raw_lock:
             prev = _raw.get(key)
         if prev is None:
-            prev = _load_saved(key)
+            prev = _load_saved(key, sql)
         now = time.time()
         every = config.DELTA_FULL_RELOAD_HOURS * 3600   # 0 = never automatically
         auto_full = bool(prev) and every > 0 and now - prev["full_at"] > every
@@ -433,12 +463,12 @@ def delta_query(key: str, sql: str, params: dict, date_col: str) -> pd.DataFrame
         cutoff = min(max_date, today) if pd.notna(max_date) else start
         with _raw_lock:
             _raw[key] = entry = {"df": df, "dates": dates, "cutoff": cutoff, "full_at": full_at, "sql": sql,
-                                 "start": start}
+                                 "start": start, "saved_at": 0 if full else prev.get("saved_at", 0)}
             refresh_log[key] = {"mode": "full" if full else "delta", "rows_fetched": fetched,
                                 "rows_total": len(df), "seconds": round(time.time() - t0, 2),
                                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                 "cutoff": None if pd.isna(cutoff) else str(cutoff.date())}
-        _save_in_background(key, entry)
+        _save_in_background(key, entry, full)
         return df  # callers never modify it in place (clean_frame copies first)
 
 

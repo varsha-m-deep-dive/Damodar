@@ -34,6 +34,10 @@ PG_SCHEMA = _env("PGSCHEMA", "public")          # schema that holds the views
 # Schema for the dashboard's own table of login accounts (<schema>.users), created on first use.
 # Kept apart from the Tally views, which are only read.
 AUTH_SCHEMA = (_env("AUTH_SCHEMA", "dashboard") or "dashboard").strip().lower()
+# Keep the finished page figures and the history tables in that schema too (see persist.py),
+# so a restart or deploy serves pages at once and only reads recent rows from Tally.
+PERSIST_STATE = _env("PERSIST_STATE", "1") not in ("0", "false", "False", "no")
+RAW_SNAPSHOT_HOURS = _env("RAW_SNAPSHOT_HOURS", 6, float)  # re-save history tables at most this often
 CACHE_TTL_SECONDS = _env("CACHE_TTL_SECONDS", 900, int)
 DB_MAX_CONCURRENT = _env("DB_MAX_CONCURRENT", 4, int)   # queries running at once (a refresh reads tables in parallel)
 DB_RETRIES = _env("DB_RETRIES", 2, int)                 # retries after a dropped connection

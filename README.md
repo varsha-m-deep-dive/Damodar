@@ -176,7 +176,11 @@ The first load reads up to 5 years of history (~180,000 sales lines, about 40 s)
 - Re-reading the last 45 days (not just "new" rows) picks up recent edits, cancellations and deletions.
 - An edit to an entry **older than 45 days** is picked up only with **Full reload** (admins). All history is never re-read automatically (set `DELTA_FULL_RELOAD_HOURS` to make it automatic again).
 - Applies to sales, bill-wise, purchases, orders, production and voucher headers. Balances (outstanding, payables, stock, BOM, masters) are small and always read in full.
-- A restart or new deployment starts with one full read of the history (on DigitalOcean the disk is replaced at every restart, so nothing can be kept there). Where the disk persists (a local server or a VM), set `RAW_CACHE_DIR` and a restart continues from the saved tables with a normal refresh instead.
+- **Restarts and deploys do not start from nothing.** The server keeps two saved copies in its own schema `dashboard` in the database (the host's disk is wiped at every restart, so the database is what survives):
+  - `dashboard.kpi_results`: the finished answer of every page view (~0.3 MB). A restarted server loads them in ~5 s and answers pages at once, with a note on the page saying when they were saved. Pages switch to fresh figures by themselves once they are in.
+  - `dashboard.raw_snapshots`: each history table, compressed (~13 MB for all 5 years). A restarted server continues from it with a delta read (measured: 21 s instead of 82 s locally; ~228 s on DigitalOcean before). Saved after every full read and otherwise every `RAW_SNAPSHOT_HOURS` (6).
+  - Snapshots are signed with `AUTH_SECRET` and ignored if the signature does not match. A local copy of the server without the same `AUTH_SECRET` writes snapshots the live server will not use (it then reads in full once and saves its own); set `PERSIST_STATE=0` in a local `.env` to keep local runs out of these tables.
+  - `RAW_CACHE_DIR` (disk) is used instead of the database snapshots when set, for servers whose disk persists.
 
 ## 7. Speed
 
@@ -188,7 +192,8 @@ How the dashboard stays fast. Measured 27-Nov-2026 with the server running on a 
 | Open all 7 pages | about 1–1.5 minutes of computing | under 1 s |
 | Pages while data refreshes | waited for the refresh | unaffected (old figures stay until the new ones are ready) |
 | Refresh data | 68 s, then each page computed on first view | ~24 s, in the background |
-| Full reload / start-up | 127 s, then each page computed on first view | ~55 s, in the background |
+| Full reload | 127 s, then each page computed on first view | ~55 s, in the background |
+| Restart / deploy | 4–5 minutes on DigitalOcean before pages showed figures | pages answer in ~5 s from saved figures; fresh figures follow in ~1 minute |
 
 - **Figures computed in advance.** After every data refresh the server computes the opening view of all 7 pages (40 panels) and keeps the finished, compressed answers in memory; other choices (city/zone, 36-month RFM, 30/365-day production…) follow in the background. `/api/refresh/status` shows how long each step took.
 - **Pages never wait on the database.** Once data is loaded, requests are answered from memory; only the background refresh reads Neon. "Refresh data" and "Full reload" run in the background too, and the page switches to the new figures when they are ready.

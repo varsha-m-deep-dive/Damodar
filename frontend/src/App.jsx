@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useApi, fetchApi, clearClientCache, prefetch, wait, dt, getToken, setToken, num } from './lib.js'
 import SalesPage from './pages/Sales.jsx'
 import ReceivablesPage from './pages/Receivables.jsx'
@@ -111,12 +111,24 @@ function Dashboard({ user, onSignOut, onUserChange }) {
   const current = PAGES.find((p) => p.id === page) || extras.find((p) => p.id === page) || PAGES[0]
 
   // Once the server has data, quietly load the other pages so switching is instant.
-  const serverReady = !!(meta.data && meta.data.loading && meta.data.loading.cycles > 0)
+  const loadedOnce = !!(meta.data && meta.data.loading && meta.data.loading.cycles > 0)
+  const restored = meta.data && meta.data.restored && meta.data.restored.count > 0 ? meta.data.restored : null
+  // After a restart the server answers at once with the figures saved by its previous run.
+  const serverReady = loadedOnce || !!restored
   useEffect(() => {  // while the server is still loading after a restart, check again every 5 s
-    if (!meta.data || serverReady || !meta.data.loading) return
+    if (!meta.data || loadedOnce || !meta.data.loading) return
     const t = setTimeout(() => setMetaTick((n) => n + 1), 5000)
     return () => clearTimeout(t)
-  }, [meta.data, serverReady])
+  }, [meta.data, loadedOnce])
+  const showedSaved = useRef(false)
+  useEffect(() => {  // pages opened with saved figures switch to the fresh ones once they are in
+    if (restored && !loadedOnce) showedSaved.current = true
+    if (loadedOnce && showedSaved.current) {
+      showedSaved.current = false
+      clearClientCache()
+      setRefreshKey((k) => k + 1)
+    }
+  }, [loadedOnce, restored])
   useEffect(() => {
     if (!serverReady) return
     const t = setTimeout(() => {
@@ -147,7 +159,7 @@ function Dashboard({ user, onSignOut, onUserChange }) {
     setElapsed(0)
   }
   const updated = refreshSummary(meta.data && meta.data.refresh)
-  const startingUp = meta.data && meta.data.loading && meta.data.loading.running && !serverReady
+  const startingUp = meta.data && meta.data.loading && meta.data.loading.running && !loadedOnce
 
   let body
   if (current.id === 'admin') body = <AdminPage me={user} />
@@ -197,7 +209,9 @@ function Dashboard({ user, onSignOut, onUserChange }) {
       </aside>
       <main key={refreshKey}>
         <h1>{current.label}</h1>
-        {startingUp && <div className="warn">The server has just started and is loading data from Tally. Pages fill in as soon as it is ready.</div>}
+        {startingUp && (restored
+          ? <div className="info">Showing the figures saved at {dt(restored.saved_at)}. Newer entries from Tally appear in a few minutes.</div>
+          : <div className="warn">The server has just started and is loading data from Tally. Pages fill in as soon as it is ready.</div>)}
         {body}
       </main>
     </div>

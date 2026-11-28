@@ -132,3 +132,32 @@ def test_database_store_keeps_accounts(monkeypatch):
     with pytest.raises(RuntimeError):
         monkeypatch.setattr(config, "AUTH_SCHEMA", "bad; drop")
         auth.DbStore()
+
+
+def test_snapshots_roundtrip_and_reject_tampering(monkeypatch):
+    """persist.save_raw / load_raw against a stand-in for db.execute."""
+    from app import persist
+    rows = {}
+
+    def fake_execute(sql, params=None):
+        s = " ".join(sql.split()).lower()
+        if s.startswith("insert into dashboard.raw_snapshots"):
+            rows[params["k"]] = {"meta": __import__("json").loads(params["m"]), "blob": params["b"],
+                                 "sig": params["g"], "saved_at": pd.Timestamp.now(tz="UTC")}
+        if s.startswith("select meta"):
+            return [rows[params["k"]]] if params["k"] in rows else []
+        return []
+
+    monkeypatch.setattr(persist.db, "execute", fake_execute)
+    monkeypatch.setattr(config, "AUTH_SECRET", "test-secret")
+    df = pd.DataFrame({"date": pd.date_range("2026-01-01", periods=5), "v": range(5)})
+    entry = {"df": df, "dates": df.date, "cutoff": pd.Timestamp("2026-01-05"), "full_at": 1.0,
+             "sql": "SELECT 1", "start": pd.Timestamp("2021-01-01")}
+    persist.save_raw("t", entry)
+    back = persist.load_raw("t", "SELECT 1")
+    assert back["df"].equals(df) and back["cutoff"] == entry["cutoff"] and back["start"] == entry["start"]
+    assert persist.load_raw("t", "SELECT 2") is None                 # the query changed: read in full
+    rows["t"]["blob"] = rows["t"]["blob"][:-1] + b"x"                 # written by anything else
+    assert persist.load_raw("t", "SELECT 1") is None
+    key = persist.result_key("/api/sales/rfm", (("months", "12"),))
+    assert persist.parse_result_key(key) == ("/api/sales/rfm", (("months", "12"),))
