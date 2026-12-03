@@ -57,9 +57,35 @@ DELTA_FULL_RELOAD_HOURS = _env("DELTA_FULL_RELOAD_HOURS", 0, float)
 _raw_dir = (os.getenv("RAW_CACHE_DIR") or "").strip()
 RAW_CACHE_DIR = Path(_raw_dir) if _raw_dir else None
 
+# Snapshots outside the server: DigitalOcean Spaces (S3-compatible), same region as the app.
+# When set, history tables and page figures are saved there instead of the database.
+SPACES_BUCKET = _env("SPACES_BUCKET")
+SPACES_REGION = _env("SPACES_REGION", "blr1")
+SPACES_KEY = _env("SPACES_KEY")
+SPACES_SECRET = _env("SPACES_SECRET")
+SPACES_PREFIX = _env("SPACES_PREFIX", "snapshots")
+SPACES_ENDPOINT = _env("SPACES_ENDPOINT")   # blank = https://<region>.digitaloceanspaces.com
+
+# ---------------------------------------------------------------- web / engine split
+# ROLE=all    one process does everything (local development, the original setup)
+# ROLE=engine loads data, computes figures, refreshes, saves snapshots, runs the Sheets export.
+#             Reachable only inside the app (no public address); every /api call needs the
+#             internal token below.
+# ROLE=web    the public site: sign-in, users, and figures served from memory. It never reads
+#             Tally data; it copies finished figures from the engine every ENGINE_SYNC_SECONDS
+#             and passes anything else (refresh, custom date ranges, export) to the engine.
+#             Small, and more than one can run.
+ROLE = (_env("ROLE", "all") or "all").strip().lower()
+ENGINE_URL = (_env("ENGINE_URL", "") or "").rstrip("/")
+ENGINE_SYNC_SECONDS = _env("ENGINE_SYNC_SECONDS", 5, float)
+ENGINE_TIMEOUT_SECONDS = _env("ENGINE_TIMEOUT_SECONDS", 90, float)
+
 # ---------------------------------------------------------------- authentication
 AUTH_SECRET = _env("AUTH_SECRET")                 # long random string; signs login tokens
 AUTH_REQUIRED = _env("AUTH_REQUIRED", "1") not in ("0", "false", "False", "no")
+# Shared between web and engine (both have AUTH_SECRET); proves a call came from the web role.
+INTERNAL_TOKEN = (__import__("hmac").new(AUTH_SECRET.encode(), b"engine-internal", "sha256").hexdigest()
+                  if AUTH_SECRET else None)
 SESSION_HOURS = _env("SESSION_HOURS", 12, float)
 RESET_TOKEN_MINUTES = _env("RESET_TOKEN_MINUTES", 60, int)
 ADMIN_EMAIL = _env("ADMIN_EMAIL")                 # first admin, created if the users sheet is empty

@@ -14,18 +14,39 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, config, gsheets, sheets_export
-from .api import ROUTES, respond
+from . import auth, config, engine, gsheets, sheets_export
+from .api import ROUTES, UNCACHED, cached_result, respond
+
+if config.ROLE not in ("all", "web", "engine"):
+    raise RuntimeError(f"ROLE must be all, web or engine, not {config.ROLE!r}")
+if config.ROLE in ("web", "engine") and not config.INTERNAL_TOKEN:
+    raise RuntimeError("ROLE=web/engine needs AUTH_SECRET (it signs the calls between them).")
+if config.ROLE == "web" and not config.ENGINE_URL:
+    raise RuntimeError("ROLE=web needs ENGINE_URL (the engine's private address).")
 
 app = FastAPI(title="Damodara Oil Mill – KPI dashboard API", version="1.1")
 
 PUBLIC = {"/api/health", "/api/auth/login", "/api/auth/forgot", "/api/auth/reset", "/api/auth/config"}
 ADMIN_PREFIXES = ("/api/admin/",)
+SYSTEM_USER = {"email": "web", "name": "Web", "role": "admin"}  # engine: call made by the web role itself
 
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     path = request.url.path
+    if config.ROLE == "engine":
+        # Only the web role talks to the engine. The health check path stays open.
+        if path == "/api/auth/config":
+            return await call_next(request)
+        import hmac
+        if not hmac.compare_digest(request.headers.get("x-internal-token", ""), config.INTERNAL_TOKEN):
+            return JSONResponse({"error": "Not found."}, status_code=404)
+        import json
+        try:
+            request.state.user = json.loads(request.headers.get("x-dashboard-user") or "null") or SYSTEM_USER
+        except ValueError:
+            request.state.user = SYSTEM_USER
+        return await call_next(request)
     if request.method == "OPTIONS" or not path.startswith("/api/") or path in PUBLIC:
         return await call_next(request)
     if not config.AUTH_REQUIRED:
@@ -87,7 +108,8 @@ async def _run(fn, *args, **kw):
 async def auth_config():
     from . import emailer
     from . import db
-    return {"auth_required": config.AUTH_REQUIRED, "email_enabled": emailer.enabled(), "data_loading": db.warm_status}
+    return {"auth_required": config.AUTH_REQUIRED, "email_enabled": emailer.enabled(), "data_loading": db.warm_status,
+            "role": config.ROLE}
 
 
 @app.post("/api/auth/login")
@@ -154,8 +176,18 @@ async def reset_link(request: Request):
 
 
 # ------------------------------------------------------------------ admin: Google Sheets export
+async def _to_engine(request: Request, remember=False):
+    """Web role: pass this request to the engine and return its answer."""
+    body = await request.body() if request.method == "POST" else None
+    code, data, ctype = await run_in_threadpool(engine.forward, request.method, request.url.path,
+                                                request.url.query, body, request.state.user, remember)
+    return Response(data, status_code=code, media_type=ctype.split(";")[0])
+
+
 @app.get("/api/admin/sheets/status")
 async def sheets_status(request: Request):
+    if config.ROLE == "web":
+        return await _to_engine(request, remember=True)
     return {**sheets_export.status, "configured": bool(config.KPI_SHEET_ID and gsheets.configured()),
             "service_account": gsheets.service_account_email(),
             "interval_minutes": config.SHEETS_EXPORT_INTERVAL_MINUTES,
@@ -164,12 +196,41 @@ async def sheets_status(request: Request):
 
 @app.post("/api/admin/sheets/export")
 async def sheets_run(request: Request):
+    if config.ROLE == "web":
+        return await _to_engine(request)
     return await _run(sheets_export.run_export)
 
 
 # ------------------------------------------------------------------ KPI routes
+@app.get("/api/internal/results")
+async def internal_results(request: Request):
+    """Engine: finished figures changed since ?since= (read by the web role's sync)."""
+    if config.ROLE == "web":
+        return JSONResponse({"error": "Not found."}, status_code=404)
+    from .api import changes
+    try:
+        since = float(request.query_params.get("since", 0))
+    except ValueError:
+        since = 0.0
+    import json
+    body = await run_in_threadpool(lambda: json.dumps(changes(since), separators=(",", ":"), default=str).encode())
+    return Response(body, media_type="application/json")
+
+
+@app.get("/api/internal/engine")
+async def engine_status(request: Request):
+    """Web: is the link to the engine working (signed-in users only)."""
+    return {"role": config.ROLE, **engine.status}
+
+
 def _make(path):
     async def endpoint(request: Request):
+        if config.ROLE == "web":
+            hit = None if path in UNCACHED else cached_result(path, request.query_params)
+            if hit:
+                return Response(hit[1], status_code=hit[0], media_type="application/json")
+            # meta / status calls, refresh, or a view not computed yet: the engine answers
+            return await _to_engine(request, remember=path in ("/api/meta", "/api/refresh/status", "/api/health"))
         status, body = await run_in_threadpool(respond, path, request.query_params)
         return Response(body, status_code=status, media_type="application/json")
     endpoint.__name__ = path.strip("/").replace("/", "_").replace("-", "_")
@@ -182,18 +243,29 @@ for _p in ROUTES:
 
 @app.on_event("startup")
 async def _startup():
-    if config.AUTH_REQUIRED:
+    from .api import restore_results
+    print(f"starting as ROLE={config.ROLE}")
+    if config.ROLE == "web":
+        if config.AUTH_REQUIRED:
+            try:
+                await run_in_threadpool(auth.store)
+            except Exception as e:
+                print(f"WARNING: user store not ready: {e}")
+        await run_in_threadpool(restore_results)  # last saved figures (Spaces) until the engine answers
+        engine.start_sync()
+        return
+    if config.AUTH_REQUIRED and config.ROLE == "all":
         try:
             await run_in_threadpool(auth.store)  # creates the first admin if needed
         except Exception as e:
             print(f"WARNING: user store not ready: {e}")
     sheets_export.start_scheduler()
     from . import db, loaders
-    from .api import precompute, restore_results
+    from .api import precompute
     await run_in_threadpool(restore_results)  # pages open at once with the last saved figures
     db.start_warmer(loaders.ALL, before=loaders.prefetch_raw, after=precompute)
 
 
 _dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-if _dist.exists():
+if _dist.exists() and config.ROLE != "engine":
     app.mount("/", StaticFiles(directory=_dist, html=True), name="dashboard")

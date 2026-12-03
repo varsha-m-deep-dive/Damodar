@@ -1,7 +1,11 @@
-"""Durable copies of the server's in-memory state, kept in the dashboard's own schema
-(AUTH_SCHEMA, default "dashboard") of the Postgres database, so a restart or deploy does not
-start from nothing. The host's disk is replaced at every restart, so the database is the one
-place that survives.
+"""Durable copies of the server's in-memory state, kept outside the server so a restart or
+deploy does not start from nothing (the host's disk is replaced at every restart).
+
+Where they are kept:
+- DigitalOcean Spaces (objstore.py), when SPACES_BUCKET and its keys are set. Spaces is in the
+  same region as the app (Bangalore), so loading them takes seconds. This is the normal setup.
+- Otherwise the dashboard's own schema (AUTH_SCHEMA, default "dashboard") of the Postgres
+  database. Also read as a fallback when Spaces has nothing yet (first start after switching).
 
 - kpi_results: the finished JSON answer of every page view (compressed). A restarted server
   loads them in a few seconds and answers pages at once, while fresh data loads behind them.
@@ -21,15 +25,39 @@ import pickle
 import threading
 import time
 
-from . import config, db
+import struct
+
+from . import config, db, objstore
 
 FORMAT = 1
+_MAGIC = b"DMS1"
 _ready = False
 _ready_lock = threading.Lock()
 
 
 def enabled() -> bool:
-    return bool(config.PERSIST_STATE and config.PG.get("host") and not config.DEMO_EXCEL)
+    return bool(config.PERSIST_STATE and not config.DEMO_EXCEL and (objstore.enabled() or config.PG.get("host")))
+
+
+def where() -> str:
+    return "spaces" if objstore.enabled() else "database"
+
+
+def _pack(meta: dict, blob: bytes) -> bytes:
+    """One Spaces object: magic, signature over (meta + blob), meta length, meta JSON, blob."""
+    m = json.dumps(meta, separators=(",", ":")).encode()
+    return _MAGIC + _sign(m + blob).encode() + struct.pack(">I", len(m)) + m + blob
+
+
+def _unpack(data: bytes):
+    """(meta, blob), or None if the object is not one of ours or its signature does not match."""
+    if not data or data[:4] != _MAGIC:
+        return None
+    sig, (n,) = data[4:68].decode(), struct.unpack(">I", data[68:72])
+    m, blob = data[72:72 + n], data[72 + n:]
+    if not hmac.compare_digest(sig, _sign(m + blob)):
+        return None
+    return json.loads(m), blob
 
 
 def _schema():
@@ -81,7 +109,18 @@ def _sign(blob: bytes) -> str:
 
 # ------------------------------------------------------------------ KPI results
 def save_results(items):
-    """items: [(key, status, json_bytes)]. Replaces the stored set in one round trip."""
+    """items: [(key, status, json_bytes)]. Replaces the stored set in one write."""
+    if objstore.enabled():
+        from datetime import datetime, timezone
+        bundle = [[k, st, b.decode()] for k, st, b in items]
+        blob = gzip.compress(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode(), 6)
+        objstore.put("kpi_results.bin", _pack({"format": FORMAT, "count": len(items),
+                                                "saved_at": datetime.now(timezone.utc).isoformat()}, blob))
+        return
+    _save_results_db(items)
+
+
+def _save_results_db(items):
     _ensure()
     keys = [k for k, _, _ in items]
     db.execute(f"""
@@ -98,6 +137,16 @@ def save_results(items):
 
 def load_results():
     """[(key, status, json_bytes, saved_at)] as last saved."""
+    if objstore.enabled():
+        from datetime import datetime
+        got = _unpack(objstore.get("kpi_results.bin"))
+        if got:
+            meta, blob = got
+            at = datetime.fromisoformat(meta["saved_at"])
+            return [(k, st, b.encode(), at) for k, st, b in json.loads(gzip.decompress(blob))]
+        if not config.PG.get("host"):
+            return []
+        # nothing in Spaces yet: use what the database copy has (first start after switching)
     _ensure()
     rows = db.execute(f"select key, status, body, saved_at from {_schema()}.kpi_results")
     return [(r["key"], r["status"], gzip.decompress(r["body"]), r["saved_at"]) for r in rows]
@@ -116,7 +165,6 @@ def parse_result_key(s):
 def save_raw(key, entry):
     """Store one history table (the delta_query entry). The pickle is compressed as it is
     written, so only the compressed bytes are ever held in memory."""
-    _ensure()
     t = time.time()
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as gz:
@@ -125,7 +173,13 @@ def save_raw(key, entry):
     del buf
     meta = {"format": FORMAT, "cutoff": str(entry["cutoff"]), "full_at": entry["full_at"],
             "sql": hashlib.sha256(entry["sql"].encode()).hexdigest(), "start": str(entry["start"]),
-            "rows": len(entry["df"])}
+            "rows": len(entry["df"]), "saved": time.time()}
+    if objstore.enabled():
+        objstore.put(f"raw/{key}.bin", _pack(meta, blob))
+        print(f"{key}: snapshot saved to Spaces ({meta['rows']} rows, {len(blob) / 1e6:.1f} MB) "
+              f"in {time.time() - t:.1f}s")
+        return
+    _ensure()
     db.execute(f"""
         insert into {_schema()}.raw_snapshots (key, meta, blob, sig) values (%(k)s, %(m)s, %(b)s, %(g)s)
         on conflict (key) do update set meta = excluded.meta, blob = excluded.blob, sig = excluded.sig,
@@ -138,23 +192,39 @@ def load_raw(key, sql):
     """The delta_query entry saved for `key`, or None if there is none or it does not match
     the current query, format or signing key."""
     import pandas as pd
-    _ensure()
+    from datetime import datetime, timezone
     t = time.time()
-    rows = db.execute(f"select meta, blob, sig, saved_at from {_schema()}.raw_snapshots where key = %(k)s", {"k": key})
-    if not rows:
-        return None
-    r = rows[0]
-    meta, blob = r["meta"], bytes(r["blob"])
+    meta = None
+    if objstore.enabled():
+        data = objstore.get(f"raw/{key}.bin")
+        if data is not None:
+            got = _unpack(data)
+            del data
+            if not got:
+                print(f"{key}: Spaces snapshot signature does not match; ignoring it")
+                return None
+            meta, blob = got
+            saved_at = datetime.fromtimestamp(meta.get("saved", 0), timezone.utc)
+        elif not config.PG.get("host"):
+            return None
+    if meta is None:  # database copy (no Spaces, or nothing in Spaces yet)
+        _ensure()
+        rows = db.execute(f"select meta, blob, sig, saved_at from {_schema()}.raw_snapshots where key = %(k)s",
+                          {"k": key})
+        if not rows:
+            return None
+        r = rows[0]
+        meta, blob, saved_at = r["meta"], bytes(r["blob"]), r["saved_at"]
+        if not hmac.compare_digest(r["sig"], _sign(blob)):
+            print(f"{key}: snapshot signature does not match; ignoring it")
+            return None
     if meta.get("format") != FORMAT or meta.get("sql") != hashlib.sha256(sql.encode()).hexdigest():
         return None  # saved by an older version of the query: read in full
-    if not hmac.compare_digest(r["sig"], _sign(blob)):
-        print(f"{key}: snapshot signature does not match; ignoring it")
-        return None
     with gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb") as gz:
         data = pickle.load(gz)  # signed by this app (checked above)
     del blob
-    print(f"{key}: continuing from snapshot ({meta['rows']} rows, saved {r['saved_at']:%Y-%m-%d %H:%M}) "
+    print(f"{key}: continuing from {where()} snapshot ({meta['rows']} rows, saved {saved_at:%Y-%m-%d %H:%M}) "
           f"in {time.time() - t:.1f}s")
     return {"df": data["df"], "dates": data["dates"], "cutoff": pd.Timestamp(meta["cutoff"]),
             "full_at": float(meta["full_at"]), "sql": sql, "start": pd.Timestamp(meta["start"]),
-            "saved_at": r["saved_at"].timestamp()}
+            "saved_at": saved_at.timestamp()}

@@ -176,9 +176,9 @@ The first load reads up to 5 years of history (~180,000 sales lines, about 40 s)
 - Re-reading the last 45 days (not just "new" rows) picks up recent edits, cancellations and deletions.
 - An edit to an entry **older than 45 days** is picked up only with **Full reload** (admins). All history is never re-read automatically (set `DELTA_FULL_RELOAD_HOURS` to make it automatic again).
 - Applies to sales, bill-wise, purchases, orders, production and voucher headers. Balances (outstanding, payables, stock, BOM, masters) are small and always read in full.
-- **Restarts and deploys do not start from nothing.** The server keeps two saved copies in its own schema `dashboard` in the database (the host's disk is wiped at every restart, so the database is what survives):
-  - `dashboard.kpi_results`: the finished answer of every page view (~0.3 MB). A restarted server loads them in ~5 s and answers pages at once, with a note on the page saying when they were saved. Pages switch to fresh figures by themselves once they are in.
-  - `dashboard.raw_snapshots`: each history table, compressed (~13 MB for all 5 years). A restarted server continues from it with a delta read (measured: 21 s instead of 82 s locally; ~228 s on DigitalOcean before). Saved after every full read and otherwise every `RAW_SNAPSHOT_HOURS` (6).
+- **Restarts and deploys do not start from nothing.** The server keeps two saved copies outside itself (the host's disk is wiped at every restart). With `SPACES_BUCKET` set (the live setup) they are objects in **DigitalOcean Spaces** in Bangalore, next to the app, so they load in seconds; without it they are tables in the schema `dashboard` of the database (in the USA, so slower to load). If Spaces has nothing yet, the database copy is used once.
+  - `kpi_results` (`snapshots/kpi_results.bin` in Spaces, or `dashboard.kpi_results`): the finished answer of every page view (~0.3 MB). A restarted server loads them in ~5 s and answers pages at once, with a note on the page saying when they were saved. Pages switch to fresh figures by themselves once they are in.
+  - `raw_snapshots` (`snapshots/raw/<table>.bin` in Spaces, or `dashboard.raw_snapshots`): each history table, compressed (~13 MB for all 5 years). A restarted server continues from it with a delta read (measured: 21 s instead of 82 s locally; ~228 s on DigitalOcean before). Saved after every full read and otherwise every `RAW_SNAPSHOT_HOURS` (6).
   - Snapshots are signed with `AUTH_SECRET` and ignored if the signature does not match. A local copy of the server without the same `AUTH_SECRET` writes snapshots the live server will not use (it then reads in full once and saves its own); set `PERSIST_STATE=0` in a local `.env` to keep local runs out of these tables.
   - `RAW_CACHE_DIR` (disk) is used instead of the database snapshots when set, for servers whose disk persists.
 
@@ -247,6 +247,20 @@ Create App → GitHub → `varsha-m-deep-dive/Damodar`, branch `main` → Docker
 | `EMAIL_PROVIDER`, `SMTP_USER`, `SMTP_PASSWORD` (or `RESEND_API_KEY`, `EMAIL_FROM`) | section 8 |
 
 Health check path: `/api/auth/config`. It does not query the database, so Neon can still sleep when nobody is using the dashboard.
+
+### Web and engine (two parts)
+The live app runs the same Docker image twice, chosen by `ROLE` (see [.do/app.yaml](.do/app.yaml)):
+
+```
+Browser ──► damodar (ROLE=web, public, 512 MB) ──private network──► engine (ROLE=engine, 1 GB) ──► Neon
+               │  sign-in, users, pages from memory                     │  reads Tally, computes figures,
+               │  copies finished figures every 5 s                     │  refresh, Sheets export
+               └──────────── both read/write snapshots ─────────────────┴──► Spaces (blr1)
+```
+
+- **web** never reads Tally data. It keeps a copy of every finished page view, refreshed from the engine every `ENGINE_SYNC_SECONDS` (5), so pages open at once. Refresh, status, the Sheets export and any view not computed yet (e.g. a new date range) are passed to the engine. If the engine is restarting, pages keep working from the copy (loaded from Spaces at start-up). The web part holds no data of its own, so more than one can run.
+- **engine** has no public address. Every call to it must carry a token derived from `AUTH_SECRET` (so both parts need the same `AUTH_SECRET`); anything else gets 404. It now has the whole 1 GB for data, which the website used to share.
+- `ROLE=all` (the default) runs both in one process, as before; local development needs nothing new.
 
 ### Vercel (dashboard)
 Add New → Project → import `varsha-m-deep-dive/Damodar` → **Root Directory `frontend`** → Environment Variable `VITE_API_BASE=https://<your-app>.ondigitalocean.app` → Deploy. Then put the Vercel URL into `FRONTEND_URL` / `ALLOWED_ORIGINS` on DigitalOcean.

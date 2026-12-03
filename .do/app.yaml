@@ -1,22 +1,31 @@
 # DigitalOcean App Platform spec (the same settings as the web console).
 # Values marked SECRET: set them in the console (Settings -> Environment Variables -> Encrypt).
 # Never commit real passwords or keys in this file.
-name: damodar
+#
+# Two parts, built from the same Docker image (ROLE picks what each one does):
+#   damodar (ROLE=web)    public site: sign-in, users, pages served from memory. Small.
+#   engine  (ROLE=engine) private: reads Tally data, computes figures, refreshes, saves
+#                         snapshots to Spaces, runs the Sheets export. No public address.
+# Snapshots (history tables + finished page figures) are kept in DigitalOcean Spaces in the
+# same region (SPACES_*), so restarts and deploys are ready in seconds.
+name: damodar-app
 region: blr
 services:
   - name: damodar
-    github:
+    github: &repo
       repo: varsha-m-deep-dive/Damodar
       branch: main
       deploy_on_push: true
     dockerfile_path: Dockerfile
     http_port: 8080
-    instance_count: 1            # keep 1: data cache and scheduled export live in the container
-    instance_size_slug: apps-s-1vcpu-1gb
+    instance_count: 1            # can be raised: the web part keeps no data of its own
+    instance_size_slug: apps-s-1vcpu-0.5gb
     health_check:
-      http_path: /api/auth/config   # does not touch the database (keeps Neon able to sleep)
+      http_path: /api/auth/config   # does not touch the database
       initial_delay_seconds: 20
-    envs:
+    envs: &envs
+      - {key: ROLE, value: web}
+      - {key: ENGINE_URL, value: "http://engine:8080"}
       # database (Neon)
       - {key: PGHOST, value: ep-morning-sound-aujg3fb5-pooler.c-10.us-east-1.aws.neon.tech}
       - {key: PGDATABASE, value: easyreports4.0_tally_abd296b5203a437aa233f12df68280b0}
@@ -25,13 +34,18 @@ services:
       - {key: PGSSLMODE, value: require}
       - {key: PGCHANNELBINDING, value: require}
       - {key: PGSCHEMA, value: public}
-      # sign-in
+      # snapshots outside the server (DigitalOcean Spaces, Bangalore)
+      - {key: SPACES_BUCKET, value: SET_IN_CONSOLE}
+      - {key: SPACES_REGION, value: blr1}
+      - {key: SPACES_KEY, type: SECRET, value: SET_IN_CONSOLE}
+      - {key: SPACES_SECRET, type: SECRET, value: SET_IN_CONSOLE}
+      # sign-in (AUTH_SECRET must be the same on both parts: it also signs calls between them)
       - {key: AUTH_SECRET, type: SECRET, value: SET_IN_CONSOLE}
       - {key: ADMIN_EMAIL, value: SET_IN_CONSOLE}
       - {key: ADMIN_PASSWORD, type: SECRET, value: SET_IN_CONSOLE}
       - {key: FRONTEND_URL, value: https://YOUR-PROJECT.vercel.app}
       - {key: ALLOWED_ORIGINS, value: https://YOUR-PROJECT.vercel.app}
-      # Google Sheets
+      # Google Sheets (used by the engine)
       - {key: GOOGLE_SERVICE_ACCOUNT_JSON, type: SECRET, value: SET_IN_CONSOLE}
       - {key: KPI_SHEET_ID, value: SET_IN_CONSOLE}
       - {key: SHEETS_EXPORT_INTERVAL_MINUTES, value: "60"}
@@ -39,3 +53,17 @@ services:
       - {key: EMAIL_PROVIDER, value: smtp}
       - {key: SMTP_USER, value: SET_IN_CONSOLE}
       - {key: SMTP_PASSWORD, type: SECRET, value: SET_IN_CONSOLE}
+
+  - name: engine
+    github: *repo
+    dockerfile_path: Dockerfile
+    internal_ports: [8080]       # private: only the web part can reach it (http://engine:8080)
+    instance_count: 1            # keep 1: it holds the data and runs the schedules
+    instance_size_slug: apps-s-1vcpu-1gb   # the whole 1 GB is for data now; raise if history grows
+    health_check:
+      http_path: /api/auth/config
+      port: 8080
+      initial_delay_seconds: 20
+    envs:
+      - {key: ROLE, value: engine}
+      # plus every variable of the damodar part except ROLE / ENGINE_URL (same values)

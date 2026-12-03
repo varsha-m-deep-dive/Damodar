@@ -190,7 +190,7 @@ def _store(key, status, body, stamp):
         _dirty = True
         old = _results.get(key)
         _results[key] = {"version": stamp[0], "day": stamp[1], "status": status, "body": payload,
-                         "used": old["used"] if old else time.time()}
+                         "used": old["used"] if old else time.time(), "at": time.time()}
         if len(_results) > MAX_ENTRIES:  # drop the least recently used
             for k, _ in sorted(_results.items(), key=lambda kv: kv[1]["used"])[:len(_results) - MAX_ENTRIES]:
                 _results.pop(k, None)
@@ -318,7 +318,8 @@ def restore_results():
         for k, status, body, _ in items:
             key = persist.parse_result_key(k)
             if key not in _results:
-                _results[key] = {"version": RESTORED, "day": day, "status": status, "body": body, "used": now}
+                _results[key] = {"version": RESTORED, "day": day, "status": status, "body": body, "used": now,
+                                 "at": now}
     if items:
         restored.update(count=len(items), saved_at=max(s for *_, s in items).isoformat(timespec="seconds"),
                         seconds=round(time.time() - t, 1))
@@ -366,3 +367,43 @@ def refresh_data(full=False):
     KPI results. Old results keep being served until the new ones are ready."""
     return db.refresh(loaders.ALL, fresh_after=time.time(), full=full, before=loaders.prefetch_raw, after=precompute,
                       mode="full reload" if full else "refresh")
+
+
+# ------------------------------------------------------------------ web / engine split (ROLE)
+def changes(since: float):
+    """Engine: results stored after `since` (engine clock), plus the list of all current keys
+    so the web role can drop views the engine has let go. Read by the web role's sync."""
+    now = time.time()
+    with _results_lock:
+        keys = [persist.result_key(*k) for k in _results]
+        items = [[persist.result_key(*k), e["status"], e["body"].decode(), e["version"] == RESTORED]
+                 for k, e in _results.items() if e.get("at", 0) > since]
+    return {"now": now, "keys": keys, "items": items, "status": db.warm_status, "restored": restored}
+
+
+def apply_changes(data: dict):
+    """Web: take in what `changes` returned."""
+    keep = {persist.parse_result_key(k) for k in data["keys"]}
+    with _results_lock:
+        for k, status, body, was_restored in data["items"]:
+            key = persist.parse_result_key(k)
+            old = _results.get(key)
+            _results[key] = {"version": RESTORED if was_restored else 0, "day": date.today().isoformat(),
+                             "status": status, "body": body.encode(),
+                             "used": old["used"] if old else time.time(), "at": time.time()}
+        for k in [k for k in _results if k not in keep]:
+            _results.pop(k, None)
+    db.warm_status.clear()
+    db.warm_status.update(data.get("status") or {})
+    restored.update(data.get("restored") or {})
+
+
+def cached_result(path, query):
+    """Web: (status, body) of a finished result held in memory, or None."""
+    key = (path, _norm(query))
+    with _results_lock:
+        e = _results.get(key)
+        if e:
+            e["used"] = time.time()
+            return e["status"], e["body"]
+    return None
